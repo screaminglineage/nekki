@@ -4,6 +4,9 @@
 // TODO: add proper help for all the commands
 // TODO: add an option to edit existing expenses (also add a flag to delete)
 // TODO: remove the income table and instead make the number denote what it is (positive/negative)
+// TODO: support stuff like 'today', 'month', etc. for `-date` options
+// TODO: also init an arena and pass it into each function
+
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -409,12 +412,12 @@ int list_expense(void *data, int cols, char **row, char **header) {
 
 #if OS_WINDOWS
     SYSTEMTIME datetime = {0};
-    datetime.wYear   = i64_from_str(strlist_pop(&elems));
-    datetime.wMonth  = i64_from_str(strlist_pop(&elems));
-    datetime.wDay    = i64_from_str(strlist_pop(&elems));
-    datetime.wHour   = i64_from_str(strlist_pop(&elems));
-    datetime.wMinute = i64_from_str(strlist_pop(&elems));
-    datetime.wSecond = i64_from_str(strlist_pop(&elems));
+    datetime.wYear   = (WORD)i64_from_str(strlist_pop(&elems));
+    datetime.wMonth  = (WORD)i64_from_str(strlist_pop(&elems));
+    datetime.wDay    = (WORD)i64_from_str(strlist_pop(&elems));
+    datetime.wHour   = (WORD)i64_from_str(strlist_pop(&elems));
+    datetime.wMinute = (WORD)i64_from_str(strlist_pop(&elems));
+    datetime.wSecond = (WORD)i64_from_str(strlist_pop(&elems));
 
     SYSTEMTIME datetime_local;
     if (SystemTimeToTzSpecificLocalTime(NULL, &datetime, &datetime_local)) {
@@ -442,8 +445,19 @@ bool command_info(Command *self, Str program_name, int argc, char **argv, sqlite
     char *err;
     // TODO: only show a specific month's data
     // int ret = sqlite3_exec(db, "select * from expenses where timestamp like '2026-11-\%' escape '\\';", list_expense, NULL, &err);
-    int ret = sqlite3_exec(db, "select * from expenses;", list_expense, NULL, &err);
+    int ret = sqlite3_exec(db, "select * from expenses order by timestamp;", list_expense, NULL, &err);
     assertf(ret == SQLITE_OK, "failed to run sql statement: %s", err);
+
+    if (*left) {
+        Temp tmp = arena_temp();
+        // Date date = get_current_date();
+        // TODO: implement this
+        // ret = sqlite3_exec(db, 
+        //         strf(tmp.arena, "select sum(price) from expenses where timestamp like '%d-%d-\%' escape '\\';", date.year, date.month),
+        //         print_left, NULL, &err);
+        // assertf(ret == SQLITE_OK, "failed to run sql statement: %s", err);
+        arena_temp_release(tmp);
+    }
 
     return true;
 
@@ -455,6 +469,8 @@ bool command_info(Command *self, Str program_name, int argc, char **argv, sqlite
 
 
 bool command_edit(Command *self, Str program_name, int argc, char **argv, sqlite3 *db) {
+    unused(program_name);
+    unused(self);
     bool result = false;
 
     Cli cli = {0};
@@ -479,100 +495,78 @@ bool command_edit(Command *self, Str program_name, int argc, char **argv, sqlite
 
     // TODO: reserve the 0 ID before so that there is no ambiguity whether the user
     // entered an ID of 0 or if the parsing failed
-    int id = i64_from_str(cli.pos_args.head->string);
+    int id = (int)i64_from_str(cli.pos_args.head->string);
     // TODO: check that ID is valid
     // if (!db_entry_exists(db, id)) return false;
 
-    // TODO: Rewrite this entire thing to be more command line friendly
-    // -all 100,stuff[,extra details,2026-11-09_22:51:12]
-    // -price 100
-    // -tag new-tag
-    // -info 'extra info'
-    // -date 2022-11-02
     Temp tmp = arena_temp();
 
-    int value_int   = 0;
-    Str value_str   = str_zero();
-    Str field_title = str_zero();
+    StrBuilder sql = {0};
 
-    size_t buf_size = 256;
-    char *buf = arena_push(tmp.arena, char, buf_size);
-    bool done = false;
-    do {
-        fprintf(stdout, "Enter field to edit [p]rice/[t]ag/[i]nfo/[d]ate/: ");
-        fgets(buf, buf_size, stdin);
-        char field = char_to_lower(buf[0]);
+    sb_push(&sql, S("update expenses set "));
 
-        if (!(field == 'p' || field == 't' || field == 'i' || field == 'd')) {
-            log_error("Enter one of p/t/i/d");
-            continue;
+    int count = 1;
+    int price_index = 0;
+    int tag_index = 0;
+    int info_index = 0;
+    int date_index = 0;
+
+    if (all->length != 0) {
+        todof("implement -all");
+    }
+
+
+    if (*price) {
+        sb_push(&sql, S("price = ? "));
+        price_index = count++;
+    }
+    if (tag->length != 0) {
+        if (count > 1) sb_push(&sql, ",");
+        sb_push(&sql, S("tag = ? "));
+        tag_index = count++;
+    }
+    if (info->length != 0) {
+        if (count > 1) sb_push(&sql, ",");
+        sb_push(&sql, S("info = ? "));
+        info_index = count++;
+    }
+    if (date->length != 0) {
+        *date = date_to_iso(tmp.arena, *date);
+        if (date->length == 0) {
+            log_error("invalid datetime format, must be in 'yyyy-mm-dd[_HH:MM:SS]'");
+            goto end;
         }
-
-        fprintf(stdout, "Enter new value: ");
-        fgets(buf, buf_size, stdin);
-        Str input = {
-            .data = buf,
-            .length = strcspn(buf, "\n")
-        };
-
-
-        switch (field) {
-            case 'p': {
-                field_title = S("price");
-                int price = i64_from_str(input);
-                if (price == 0) {
-                    log_error("expected int value for field: '%.*s' but got '%s'", SArg(field_title), buf);
-                    continue;
-                }
-                value_int = price;
-            } break;
-
-            case 't': {
-                field_title = S("tag");
-                value_str = input;
-            } break;
-
-            case 'i': {
-                field_title = S("info");
-                value_str = input;
-            } break;
-
-            case 'd': {
-                field_title = S("timestamp");
-                Str datetime = date_to_iso(tmp.arena, input);
-                if (datetime.length == 0) {
-                    log_error("invalid datetime format, must be in 'yyyy-mm-dd[_HH:MM:SS]'");
-                    continue;
-                }
-                value_str = datetime;
-            } break;
-
-            default: migi_unreachable();
-        }
-
-        done = true;
-    } while (!done);
+        if (count > 1) sb_push(&sql, ",");
+        sb_push(&sql, S("timestamp = ? "));
+        date_index = count++;
+    }
+    sb_push(&sql, S("where id = ?;"));
 
     sqlite3_stmt *stmt;
-    Str sql = strf(tmp.arena, "update expenses set %.*s = ? where id = ?;", SArg(field_title));
-    if (sqlite3_prepare_v2(db, sql.data, sql.length, &stmt, NULL)) {
-        goto end;
+    Str sql_str = sb_to_str(&sql);
+    if (sqlite3_prepare_v2(db, sql_str.data, sql_str.length, &stmt, NULL)) goto end;
+
+    if (*price) {
+        if (sqlite3_bind_int(stmt, price_index, *price)) goto end;
+    }
+    if (tag->length != 0) {
+        if (sqlite3_bind_text(stmt, tag_index, tag->data, tag->length, SQLITE_STATIC)) goto end;
+    }
+    if (info->length != 0) {
+        if (sqlite3_bind_text(stmt, info_index, info->data, info->length, SQLITE_STATIC)) goto end;
+    }
+    if (date->length != 0) {
+        if (sqlite3_bind_text(stmt, date_index, date->data, date->length, SQLITE_STATIC)) goto end;
     }
 
-    if (field_title.data[0] == 'p') {
-        if (sqlite3_bind_int(stmt, 1, value_int)) goto end;
-    } else {
-        if (sqlite3_bind_text(stmt, 1, value_str.data, value_str.length, SQLITE_STATIC)) goto end;
-    }
-
-    if (sqlite3_bind_int(stmt, 2, id)) goto end;
+    if (sqlite3_bind_int(stmt, count, id)) goto end;
 
     if (sqlite3_step(stmt) == SQLITE_ERROR) {
         goto end;
     }
 
     if (sqlite3_finalize(stmt) != SQLITE_OK) {
-        migi_log(Log_Error, "Failed to run query: '%.*s'", SArg(sql));
+        migi_log(Log_Error, "Failed to run query: '%.*s'", SArg(sql_str));
         goto end;
     }
 
@@ -682,9 +676,9 @@ bool command_stat(Command *self, Str program_name, int argc, char **argv, sqlite
 int main(int argc, char **argv) {
     int result = 1;
 
-    // TODO: also init an arena and pass it into each function
     sqlite3 *db = NULL;
-    if (!db_init(S("data.db"), &db)) {
+    // TODO: remove the hardcoded db path
+    if (!db_init(S("C:\\Users\\Aditya\\bin\\data.db"), &db)) {
         goto end;
     }
 

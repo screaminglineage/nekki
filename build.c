@@ -117,6 +117,7 @@ static Cmd prepare_compiler(Str compiler, bool optimize, bool sanitizers, Str fi
             cmd_push(&command, S("/fsanitize=address"));
         }
     }
+    cmd_push(&command, S("/MT"));
     cmd_push_many(&command, S("/link"), S("/LIBPATH:../sqlite-build"), S("sqlite3.lib"), S("/INCREMENTAL:NO"));
 
 #else
