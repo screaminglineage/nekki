@@ -2,9 +2,7 @@
 // TODO: make a function that takes the data and adds them to the expense table and call
 // that from both command_add and command_import (this might require the TODO from db_prepare_and_run)
 // TODO: add proper help for all the commands
-// TODO: add an option to edit existing expenses (also add a flag to delete)
 // TODO: remove the income table and instead make the number denote what it is (positive/negative)
-// TODO: support stuff like 'today', 'month', etc. for `-date` options
 // TODO: also init an arena and pass it into each function
 
 
@@ -16,6 +14,7 @@
 
 #include "sqlite/sqlite3.h"
 
+#define MIGI_INCLUDE_FILESYSTEM
 #include "migi.h"
 
 typedef struct Command Command;
@@ -194,16 +193,19 @@ bool db_insert_income(sqlite3 *db, Str year, Str month, Str income, bool increme
 typedef struct {
     int year;
     int month;
+    int day;
 } Date;
 
 
+// TODO: this wrapper can probably be inlined wherever it is being used
 Date get_current_date() {
 #if OS_WINDOWS
     SYSTEMTIME local_time;
     GetLocalTime(&local_time);
     return (Date){
-        .month = local_time.wMonth,
         .year = local_time.wYear,
+        .month = local_time.wMonth,
+        .day = local_time.wDay,
     };
 #else
     #error "implement function for platform"
@@ -259,6 +261,31 @@ int64_t i64_from_str(Str string) {
 
 // Takes date in the format `yyyy-mm-dd[_HH:MM:SS]` and converts to ISO 8601 format
 Str date_to_iso(Arena *arena, Str date) {
+    // TODO: if only time is provided then use the current day as the date (how to detect its only time though?)
+    // TODO: document this feature in the help/error messages
+    if (str_eq(date, S("today")) || str_eq(date, S("now"))) {
+#if OS_WINDOWS
+        SYSTEMTIME datetime_local, datetime_utc;
+        GetLocalTime(&datetime_local);
+
+        if (str_eq(date, S("today"))) {
+            datetime_local.wHour         = 0;
+            datetime_local.wMinute       = 0;
+            datetime_local.wSecond       = 0;
+            datetime_local.wMilliseconds = 0;
+        }
+
+        if (!TzSpecificLocalTimeToSystemTime(NULL, &datetime_local, &datetime_utc)) return str_zero();
+
+        return strf(arena, "%02d-%02d-%02d %02d:%02d:%02d",
+                datetime_utc.wYear, datetime_utc.wMonth, datetime_utc.wDay,
+                datetime_utc.wHour, datetime_utc.wMinute, datetime_utc.wSecond);
+#else
+#error "implement for platform"
+#endif
+
+    }
+
     StrCut datetime_cut = str_cut(date, S("_"));
 
     typedef struct {
@@ -300,13 +327,14 @@ Str date_to_iso(Arena *arena, Str date) {
     };
     SYSTEMTIME datetime_utc;
     if (!TzSpecificLocalTimeToSystemTime(NULL, &datetime_local, &datetime_utc)) return str_zero();
+
+    return strf(arena, "%02d-%02d-%02d %02d:%02d:%02d",
+            datetime_utc.wYear, datetime_utc.wMonth, datetime_utc.wDay,
+            datetime_utc.wHour, datetime_utc.wMinute, datetime_utc.wSecond);
 #else
 #error "implement for platform"
 #endif
 
-    return strf(arena, "%02d-%02d-%02d %02d:%02d:%02d",
-                        datetime_utc.wYear, datetime_utc.wMonth, datetime_utc.wDay,
-                        datetime_utc.wHour, datetime_utc.wMinute, datetime_utc.wSecond);
 }
 
 
@@ -369,7 +397,7 @@ bool command_income(Command *self, Str program_name, int argc, char **argv, sqli
     bool *inc = cli_add_bool(S("inc"), S("increment income instead of setting it"), .aliases = str_span(S("i")), .cli = &cli);
     Str *date = cli_add_str(S("date"), S("modify income for month (in yyyy-mm) [default: current]"),
                                 .aliases = str_span(S("d")), .cli = &cli);
-    if (!cli_parse_args(argc, argv, .help = "modify income", .ignore_first=true, .cli = &cli)) return false;
+    if (!cli_parse_args(argc, argv, .help = self->help, .ignore_first=true, .cli = &cli)) return false;
 
     if (cli.pos_args.length == 0) {
         log_error("atleast 1 positional argument is required for command: '%.*s'", SArg(self->name));
@@ -435,12 +463,13 @@ int list_expense(void *data, int cols, char **row, char **header) {
     return 0;
 }
 
-bool command_info(Command *self, Str program_name, int argc, char **argv, sqlite3 *db) {
+
+bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite3 *db) {
     Cli cli = {0};
     bool *left = cli_add_bool(S("left"), S("show unused income only"),  .aliases = str_span(S("l")), .cli = &cli);
     Str *month = cli_add_str(S("month"), S("list expenses for month (in yyyy-mm) [default: current]"),
                                 .aliases = str_span(S("m")), .cli = &cli);
-    if (!cli_parse_args(argc, argv, .help = "get info", .ignore_first=true, .cli = &cli)) return false;
+    if (!cli_parse_args(argc, argv, .help = self->help, .ignore_first=true, .cli = &cli)) return false;
 
     char *err;
     // TODO: only show a specific month's data
@@ -461,16 +490,16 @@ bool command_info(Command *self, Str program_name, int argc, char **argv, sqlite
 
     return true;
 
-    unused(self);
     unused(program_name);
     unused(argc);
     unused(argv);
 }
 
 
+// TODO: add a way to delete multiple rows at once
+// TODO: add a way to clear fields like info
 bool command_edit(Command *self, Str program_name, int argc, char **argv, sqlite3 *db) {
     unused(program_name);
-    unused(self);
     bool result = false;
 
     Cli cli = {0};
@@ -482,15 +511,11 @@ bool command_edit(Command *self, Str program_name, int argc, char **argv, sqlite
     StrList *all   = cli_add_list(S("all"),  S("edit all"),  .aliases = str_span(S("a")), .cli = &cli);
 
 
-    if (!cli_parse_args(argc, argv, .help = "edit info", .ignore_first=true, .cli = &cli)) return false;
+    if (!cli_parse_args(argc, argv, .help = self->help, .ignore_first=true, .cli = &cli)) return false;
 
     if (cli.pos_args.length != 1) {
         log_error("expected at least 1 entry to %s", *delete? "delete": "edit");
         return false;
-    }
-
-    if (*delete) {
-        todof("implement deletion");
     }
 
     // TODO: reserve the 0 ID before so that there is no ambiguity whether the user
@@ -500,78 +525,82 @@ bool command_edit(Command *self, Str program_name, int argc, char **argv, sqlite
     // if (!db_entry_exists(db, id)) return false;
 
     Temp tmp = arena_temp();
-
-    StrBuilder sql = {0};
-
-    sb_push(&sql, S("update expenses set "));
+    sqlite3_stmt *stmt = NULL;
 
     int count = 1;
-    int price_index = 0;
-    int tag_index = 0;
-    int info_index = 0;
-    int date_index = 0;
+    if (*delete) {
+        Str sql = S("delete from expenses where id = ?;");
+        if (sqlite3_prepare_v2(db, sql.data, sql.length, &stmt, NULL)) goto end;
+    } else {
+        StrBuilder sql = {0};
 
-    if (all->length != 0) {
-        todof("implement -all");
-    }
+        sb_push(&sql, S("update expenses set "));
 
+        int price_index = 0;
+        int tag_index = 0;
+        int info_index = 0;
+        int date_index = 0;
 
-    if (*price) {
-        sb_push(&sql, S("price = ? "));
-        price_index = count++;
-    }
-    if (tag->length != 0) {
-        if (count > 1) sb_push(&sql, ",");
-        sb_push(&sql, S("tag = ? "));
-        tag_index = count++;
-    }
-    if (info->length != 0) {
-        if (count > 1) sb_push(&sql, ",");
-        sb_push(&sql, S("info = ? "));
-        info_index = count++;
-    }
-    if (date->length != 0) {
-        *date = date_to_iso(tmp.arena, *date);
-        if (date->length == 0) {
-            log_error("invalid datetime format, must be in 'yyyy-mm-dd[_HH:MM:SS]'");
-            goto end;
+        if (all->length != 0) {
+            todof("implement -all");
         }
-        if (count > 1) sb_push(&sql, ",");
-        sb_push(&sql, S("timestamp = ? "));
-        date_index = count++;
-    }
-    sb_push(&sql, S("where id = ?;"));
 
-    sqlite3_stmt *stmt;
-    Str sql_str = sb_to_str(&sql);
-    if (sqlite3_prepare_v2(db, sql_str.data, sql_str.length, &stmt, NULL)) goto end;
+        if (*price) {
+            sb_push(&sql, S("price = ? "));
+            price_index = count++;
+        }
 
-    if (*price) {
-        if (sqlite3_bind_int(stmt, price_index, *price)) goto end;
-    }
-    if (tag->length != 0) {
-        if (sqlite3_bind_text(stmt, tag_index, tag->data, tag->length, SQLITE_STATIC)) goto end;
-    }
-    if (info->length != 0) {
-        if (sqlite3_bind_text(stmt, info_index, info->data, info->length, SQLITE_STATIC)) goto end;
-    }
-    if (date->length != 0) {
-        if (sqlite3_bind_text(stmt, date_index, date->data, date->length, SQLITE_STATIC)) goto end;
+        if (tag->length != 0) {
+            if (count > 1) sb_push(&sql, ",");
+            sb_push(&sql, S("tag = ? "));
+            tag_index = count++;
+        }
+
+        if (info->length != 0) {
+            if (count > 1) sb_push(&sql, ",");
+            sb_push(&sql, S("info = ? "));
+            info_index = count++;
+        }
+
+        if (date->length != 0) {
+            *date = date_to_iso(tmp.arena, *date);
+            if (date->length == 0) {
+                log_error("invalid datetime format, must be in 'yyyy-mm-dd[_HH:MM:SS]'");
+                goto end;
+            }
+            if (count > 1) sb_push(&sql, ",");
+            sb_push(&sql, S("timestamp = ? "));
+            date_index = count++;
+        }
+
+        sb_push(&sql, S("where id = ?;"));
+
+        Str sql_str = sb_to_str(&sql);
+        if (sqlite3_prepare_v2(db, sql_str.data, sql_str.length, &stmt, NULL)) goto end;
+
+        if (*price) {
+            if (sqlite3_bind_int(stmt, price_index, *price)) goto end;
+        }
+        if (tag->length != 0) {
+            if (sqlite3_bind_text(stmt, tag_index, tag->data, tag->length, SQLITE_STATIC)) goto end;
+        }
+        if (info->length != 0) {
+            if (sqlite3_bind_text(stmt, info_index, info->data, info->length, SQLITE_STATIC)) goto end;
+        }
+        if (date->length != 0) {
+            if (sqlite3_bind_text(stmt, date_index, date->data, date->length, SQLITE_STATIC)) goto end;
+        }
     }
 
     if (sqlite3_bind_int(stmt, count, id)) goto end;
-
-    if (sqlite3_step(stmt) == SQLITE_ERROR) {
-        goto end;
-    }
-
-    if (sqlite3_finalize(stmt) != SQLITE_OK) {
-        migi_log(Log_Error, "Failed to run query: '%.*s'", SArg(sql_str));
-        goto end;
-    }
+    if (sqlite3_step(stmt) == SQLITE_ERROR) goto end;
 
     result = true;
 end:
+    if (sqlite3_finalize(stmt) != SQLITE_OK) {
+        result = false;
+        migi_log(Log_Error, "Failed to run query: '%s'", sqlite3_sql(stmt));
+    }
     arena_temp_release(tmp);
     return result;
 }
@@ -582,7 +611,7 @@ bool command_import(Command *self, Str program_name, int argc, char **argv, sqli
     bool result = false;
 
     Cli cli = {0};
-    if (!cli_parse_args(argc, argv, .help = "import data from csv", .ignore_first=true, .cli = &cli)) return false;
+    if (!cli_parse_args(argc, argv, .help = self->help, .ignore_first=true, .cli = &cli)) return false;
 
     if (cli.pos_args.length == 0) {
         log_error("at least 1 positional argument is required for command: '%.*s'", SArg(self->name));
@@ -646,18 +675,52 @@ end:
     return result;
 }
 
-bool command_export(Command *self, Str program_name, int argc, char **argv, sqlite3 *db) {
-    Cli cli = {0};
-    Str *format = cli_add_str(S("format"), S("format to export in"), .aliases = str_span(S("f")), .cli = &cli);
-    if (!cli_parse_args(argc, argv, .help = "export data", .ignore_first=true, .cli = &cli)) return false;
 
-    unused(self);
+int row_to_csv(void *csv_, int cols, char **row, char **header) {
+    unused(header);
+
+    StrBuilder *csv = csv_;
+    for (size_t i = 0; i < cols - 1; i++) {
+        if (row[i]) sb_push(csv, row[i]);
+        sb_push(csv, ",");
+    }
+    sb_push(csv, row[cols - 1]);
+    sb_push(csv, "\n");
+    return 0;
+}
+
+
+bool command_export(Command *self, Str program_name, int argc, char **argv, sqlite3 *db) {
+    bool result = true;
+
+    Cli cli = {0};
+    Str *output = cli_add_str(S("output"), S("output file"), .value=S("out.csv"), .aliases = str_span(S("o")), .cli = &cli);
+    if (!cli_parse_args(argc, argv, .help = self->help, .ignore_first=true, .cli = &cli)) return false;
+
+    Temp tmp = arena_temp();
+
+    StrBuilder csv = {.arena=tmp.arena};
+
+    char *err;
+    int ret = sqlite3_exec(db, "select * from expenses", row_to_csv, &csv, &err);
+    if (ret != SQLITE_OK) {
+        log_error("failed to run sql statement: %s", err);
+        result = false;
+    }
+
+    if (!sb_to_file(&csv, *output)) result = false;
+
     unused(program_name);
     unused(argc);
     unused(argv);
     unused(db);
-    todo();
-    return false;
+
+    if (result) {
+        log_info("Exported to: %.*s", SArg(*output));
+    }
+
+    arena_temp_release(tmp);
+    return result;
 }
 
 
@@ -676,11 +739,13 @@ bool command_stat(Command *self, Str program_name, int argc, char **argv, sqlite
 int main(int argc, char **argv) {
     int result = 1;
 
+    Temp tmp = arena_temp();
     sqlite3 *db = NULL;
-    // TODO: remove the hardcoded db path
-    if (!db_init(S("C:\\Users\\Aditya\\bin\\data.db"), &db)) {
-        goto end;
-    }
+
+    // TODO: use an env var for this instead
+    Str db_path = get_cwd_executable(tmp.arena);
+    db_path     = path_push(tmp.arena, db_path, S("\\"), S("data.db"));
+    if (!db_init(db_path, &db)) goto end;
 
     Command commands[] = {
         {
@@ -702,13 +767,15 @@ int main(int argc, char **argv) {
             .func    = command_stat,
         },
         {
-            .name    = S("info"),
-            .help    = S("get info"),
-            .func    = command_info,
+            .name    = S("list"),
+            .help    = S("list expenses"),
+            .aliases = str_span(S("l"), S("ls")),
+            .func    = command_list,
         },
         {
             .name    = S("edit"),
-            .help    = S("edit info"),
+            .help    = S("edit expenses"),
+            .aliases = str_span(S("e")),
             .func    = command_edit,
         },
         {
@@ -720,10 +787,26 @@ int main(int argc, char **argv) {
         {
             .name    = S("export"),
             .help    = S("export data"),
-            .aliases = str_span(S("e"), S("exp")),
+            .aliases = str_span(S("exp")),
             .func    = command_export,
         },
     };
+
+
+#ifndef DMIGI_DISABLE_ASSERTS
+    // check for duplicate alias names for commands
+    for (size_t i = 0; i < array_len(commands); i++) {
+        span_foreach(&commands[i].aliases, alias) {
+            for (size_t j = i + 1; j < array_len(commands); j++) {
+                if (str_eq_any_span(*alias, commands[j].aliases)) {
+                    crash_with_message("duplicate alias: '%.*s' for command: '%.*s', first declared for command: '%.*s'", 
+                                        SArg(*alias), SArg(commands[j].name), SArg(commands[i].name));
+                }
+            }
+
+        }
+    }
+#endif
 
     Str program_name = str_from_cstr(shift_args(argc, argv));
     assertf(argc != 0, "atleast 1 argument required");
@@ -744,8 +827,10 @@ int main(int argc, char **argv) {
         log_error("No such command: '%.*s'", SArg(command));
     }
     result = result || !found;
+
 end:
     sqlite3_close(db);
+    arena_temp_release(tmp);
     return result;
 }
 
