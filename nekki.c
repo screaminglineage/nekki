@@ -3,6 +3,8 @@
 // that from both command_add and command_import (this might require the TODO from db_prepare_and_run)
 // TODO: add proper help for all the commands
 // TODO: remove the income table and instead make the number denote what it is (positive/negative)
+// TODO: store prices in the smallest unit as an integer field
+// TODO: validate all the prices taken from user
 // TODO: also init an arena and pass it into each function
 
 
@@ -10,6 +12,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "sqlite/sqlite3.h"
@@ -112,7 +115,6 @@ bool db_prepare_and_run(sqlite3 *db, Str sql, StrSpan to_bind) {
         migi_log(Log_Error, "Failed to run query: '%.*s'", SArg(sql));
         return false;
     }
-    migi_log(Log_Debug, "Successfully inserted data");
     return true;
 }
 
@@ -253,6 +255,7 @@ bool db_check_and_insert_income(sqlite3 *db) {
 
 int64_t i64_from_str(Str string) {
     char *endptr;
+    // TODO: this is incorrect since strtoll expects a null terminated string
     int64_t i64 = strtoll(string.data, &endptr, 10);
     if (endptr != string.data + string.length) return 0;
     return i64;
@@ -351,6 +354,7 @@ bool command_add(Command *self, Str program_name, int argc, char **argv, sqlite3
         return false;
     }
 
+    // TODO: parse double to check if price is valid
     Str price  = strlist_pop(&cli.pos_args);
     Str tag    = strlist_pop(&cli.pos_args);
 
@@ -542,7 +546,23 @@ bool command_edit(Command *self, Str program_name, int argc, char **argv, sqlite
         int date_index = 0;
 
         if (all->length != 0) {
-            todof("implement -all");
+            if (cli_var_was_set(price) || cli_var_was_set(tag) || cli_var_was_set(info) || cli_var_was_set(date)) {
+                log_error("option: '-%.*s' and either of '-%.*s'/'-%.*s'/'-%.*s'/'-%.*s' are mutually exclusive",
+                        SArg(cli_var_name(all)), SArg(cli_var_name(price)), SArg(cli_var_name(tag)),
+                        SArg(cli_var_name(info)), SArg(cli_var_name(date)));
+                goto end;
+            }
+
+            if (all->length != 4) {
+                log_error("expected at least 4 arguments to list option: '-%.*s' (price, tag, info, date in local timezone)",
+                        SArg(cli_var_name(all)));
+                goto end;
+            }
+
+            *price = i64_from_str(strlist_pop(all));
+            *tag   = strlist_pop(all);
+            *info  = strlist_pop(all);
+            *date  = strlist_pop(all);
         }
 
         if (*price) {
@@ -606,7 +626,6 @@ end:
 }
 
 
-// TODO: add a 4th optional field for the expense date in the CSV file
 bool command_import(Command *self, Str program_name, int argc, char **argv, sqlite3 *db) {
     bool result = false;
 
@@ -624,7 +643,7 @@ bool command_import(Command *self, Str program_name, int argc, char **argv, sqli
     if (!db_check_and_insert_income(db)) goto end;
 
     sqlite3_stmt *stmt;
-    Str sql = S("insert into expenses(price, tag, info) values(?, ?, ?);");
+    Str sql = S("insert into expenses(price, tag, info, timestamp) values(?, ?, ?, ?);");
     if (sqlite3_prepare_v2(db, sql.data, sql.length, &stmt, NULL)) goto end;
 
     // TODO: print proper error messages
@@ -641,23 +660,31 @@ bool command_import(Command *self, Str program_name, int argc, char **argv, sqli
             continue;
         }
 
-        Str price_field = fields.head->string;
+        Str price_field = strlist_pop(&fields);
         char *endptr;
-        int64_t price = strtoll(price_field.data, &endptr, 10);
-        if (endptr != price_field.data + price_field.length) {
-            log_error("expected value of type int for field 'price' but got: '%.*s'", SArg(price_field));
+        char *price_cstr = str_to_cstr(tmp.arena, price_field);
+        double price = strtod(price_cstr, &endptr);
+        if (endptr != price_cstr + price_field.length) {
+            log_error("expected value of type float for field 'price' but got: '%.*s'", SArg(price_field));
             continue;
         }
 
-        if (sqlite3_bind_int(stmt, 1, price)) { error = true; continue; }
+        if (sqlite3_bind_double(stmt, 1, price)) { error = true; continue; }
 
-        Str tag_field = fields.head->next->string;
+        Str tag_field = strlist_pop(&fields);
         if (sqlite3_bind_text(stmt, 2, tag_field.data, tag_field.length, SQLITE_STATIC)) { error = true; continue; }
 
-        if (fields.length == 3) {
-            Str extra_field = fields.head->next->next->string;
-            if (sqlite3_bind_text(stmt, 3, extra_field.data, extra_field.length, SQLITE_STATIC)) { error = true; continue; }
+        if (fields.length != 0) {
+            Str info_field = strlist_pop(&fields);
+            if (info_field.length != 0) {
+                if (sqlite3_bind_text(stmt, 3, info_field.data, info_field.length, SQLITE_STATIC)) { error = true; continue; }
+            }
         }
+
+        Str date_field = str_zero();
+        if (fields.length != 0)     date_field = strlist_pop(&fields);
+        if (date_field.length == 0) date_field = date_to_iso(tmp.arena, S("now"));
+        if (sqlite3_bind_text(stmt, 4, date_field.data, date_field.length, SQLITE_STATIC)) { error = true; continue; }
 
         if (sqlite3_step(stmt) != SQLITE_DONE) { error = true; continue; }
         if (sqlite3_reset(stmt))               { error = true; continue; }
@@ -676,11 +703,11 @@ end:
 }
 
 
-int row_to_csv(void *csv_, int cols, char **row, char **header) {
+int expense_to_csv(void *csv_, int cols, char **row, char **header) {
     unused(header);
 
     StrBuilder *csv = csv_;
-    for (size_t i = 0; i < cols - 1; i++) {
+    for (size_t i = 1; i < cols - 1; i++) {
         if (row[i]) sb_push(csv, row[i]);
         sb_push(csv, ",");
     }
@@ -702,7 +729,7 @@ bool command_export(Command *self, Str program_name, int argc, char **argv, sqli
     StrBuilder csv = {.arena=tmp.arena};
 
     char *err;
-    int ret = sqlite3_exec(db, "select * from expenses", row_to_csv, &csv, &err);
+    int ret = sqlite3_exec(db, "select * from expenses", expense_to_csv, &csv, &err);
     if (ret != SQLITE_OK) {
         log_error("failed to run sql statement: %s", err);
         result = false;
@@ -774,19 +801,19 @@ int main(int argc, char **argv) {
         },
         {
             .name    = S("edit"),
-            .help    = S("edit expenses"),
+            .help    = S("edit expenses (1st arg is the entry id to edit)"),
             .aliases = str_span(S("e")),
             .func    = command_edit,
         },
         {
             .name    = S("import"),
-            .help    = S("import data"),
+            .help    = S("import data from a csv file in the format: 'price,tag,[info,date in ISO 8601]'"),
             .aliases = str_span(S("imp")),
             .func    = command_import,
         },
         {
             .name    = S("export"),
-            .help    = S("export data"),
+            .help    = S("export data to a csv file with dates in ISO 8601 format"),
             .aliases = str_span(S("exp")),
             .func    = command_export,
         },
