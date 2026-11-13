@@ -2,9 +2,6 @@
 // TODO: make a function that takes the data and adds them to the expense table and call
 // that from both command_add and command_import (this might require the TODO from db_prepare_and_run)
 // TODO: add proper help for all the commands
-// TODO: remove the income table and instead make the number denote what it is (positive/negative)
-// TODO: store prices in the smallest unit as an integer field
-// TODO: validate all the prices taken from user
 // TODO: also init an arena and pass it into each function
 
 
@@ -47,29 +44,16 @@ bool db_init(Str db_name, sqlite3 **db) {
     const char *expenses_table =
         "create table if not exists expenses("
             "id integer primary key not null,"
-            "price varchar not null,"
+            "price integer not null,"
             "tag varchar not null,"
             "info varchar,"
             "timestamp datetime default current_timestamp);";
-
-    const char *income_table =
-        "create table if not exists income("
-            "id integer primary key not null,"
-            "year varchar not null,"
-            "month integer not null,"
-            "income integer not null);";
 
     char *error_msg;
 
     err = sqlite3_exec(*db, expenses_table, NULL, NULL, &error_msg);
     if (err) {
         migi_log(Log_Error, "Failed to create table 'expenses': '%s'", error_msg);
-        goto end;
-    }
-
-    err = sqlite3_exec(*db, income_table, NULL, NULL, &error_msg);
-    if (err) {
-        migi_log(Log_Error, "Failed to create table 'income': '%s'", error_msg);
         goto end;
     }
 
@@ -119,78 +103,11 @@ bool db_prepare_and_run(sqlite3 *db, Str sql, StrSpan to_bind) {
 }
 
 
-bool db_income_exists_for_date(sqlite3 *db, Str year, Str month, int *income) {
-    bool income_exists = false;
-
-    sqlite3_stmt *stmt;
-    const char *tail_ptr;
-    Str sql = S("select income from income where year = ? and month = ?;");
-    if (sqlite3_prepare_v2(db, sql.data, sql.length, &stmt, &tail_ptr)) return false;
-    if (sqlite3_bind_text(stmt, 1, year.data, year.length, SQLITE_STATIC)) return false;
-    if (sqlite3_bind_text(stmt, 2, month.data, month.length, SQLITE_STATIC)) return false;
-
-    if (sqlite3_step(stmt) == SQLITE_ROW) {
-        income_exists = true;
-        if (income) *income = sqlite3_column_int(stmt, 0);
-    }
-
-    if (sqlite3_finalize(stmt) != SQLITE_OK) {
-        migi_log(Log_Error, "Failed to run query: '%.*s'", SArg(sql));
-        return false;
-    }
-
-    return income_exists;
-}
 
 
 #define span_push(span, item) \
     (span)->data[(span)->length++] = (item)
 
-
-// NOTE: if 'increment' is true, then it adds 'income' to the old value (0 if it doesn't exist)
-// TODO: make this function take in `int` for year, month, income
-// To do that the TODO above the db_prepare_and_run needs to be completed
-bool db_insert_income(sqlite3 *db, Str year, Str month, Str income, bool increment) {
-    int old_income = 0;
-    bool income_exists = db_income_exists_for_date(db, year, month, &old_income);
-
-    // TODO: fix the TODO above db_prepare_and_run to simplify the following section
-    {
-        Temp tmp = arena_temp();
-
-        if (increment) {
-            char *endptr;
-            int64_t income_num = strtoll(income.data, &endptr, 10);
-            if (endptr != income.data + income.length) {
-                migi_log(Log_Error, "expected value of type int for command 'income' but got: '%.*s'", SArg(income));
-                return false;
-            }
-            income_num += old_income;
-            income = strf(tmp.arena, "%lld", income_num);
-        }
-
-        // TODO: fix this shit
-        Str sql  = str_zero();
-        Str *to_bind_buf = arena_push(tmp.arena, Str, 3);
-        StrSpan to_bind = {.data=to_bind_buf};
-        if (income_exists) {
-            sql     = S("update income set income = ? where year = ? and month = ?;");
-            span_push(&to_bind, income);
-            span_push(&to_bind, year);
-            span_push(&to_bind, month);
-            // to_bind = str_span(income, year, month);
-        } else {
-            sql     = S("insert into income(year, month, income) values(?, ?, ?);");
-            span_push(&to_bind, year);
-            span_push(&to_bind, month);
-            span_push(&to_bind, income);
-            // to_bind = str_span(year, month, income);
-        }
-        bool result = db_prepare_and_run(db, sql, to_bind); 
-        arena_temp_release(tmp);
-        return result;
-    }
-}
 
 typedef struct {
     int year;
@@ -215,42 +132,6 @@ Date get_current_date() {
 }
 
 
-bool db_check_and_insert_income(sqlite3 *db) {
-    Temp tmp = arena_temp();
-    Date date = get_current_date();
-    // TODO: fix the todo above db_prepare_and_run to not have to do this stupid shit
-    Str year = strf(tmp.arena, "%d", date.year);
-    Str month = strf(tmp.arena, "%d", date.month);
-
-    if (!db_income_exists_for_date(db, year, month, NULL)) {
-        int buf_size = 16;
-        char *buf = arena_push(tmp.arena, char, buf_size);
-
-        bool done = false;
-        int64_t income = 0;
-        do {
-            fprintf(stdout, "Enter income for %.*s-%.*s: ", SArg(year), SArg(month));
-            fgets(buf, buf_size, stdin);
-            buf[strcspn(buf, "\n")] = 0;
-
-            char *endptr;
-            income = strtoll(buf, &endptr, 10);
-            if (*endptr != '\0') {
-                log_error("input was not a valid integer\n");
-            } else {
-                done = true;
-            }
-        } while (!done);
-
-        Str income_str = strf(tmp.arena, "%lld", income);
-        if (!db_insert_income(db, year, month, income_str, false)) {
-            log_error("failed to insert income");
-            arena_temp_release(tmp);
-            return false;
-        }
-    }
-    return true;
-}
 
 
 int64_t i64_from_str(Str string) {
@@ -262,7 +143,73 @@ int64_t i64_from_str(Str string) {
 }
 
 
-// Takes date in the format `yyyy-mm-dd[_HH:MM:SS]` and converts to ISO 8601 format
+// Validates whether date is in ISO 8601 format
+// 2026-11-14 19:30:25
+// TODO: check whether this function works for edge cases
+bool date_validate(Str date_to_validate) {
+    StrCut datetime = str_cut(date_to_validate, S(" "));
+    if (!datetime.found) return false;
+
+    Str date = datetime.head;
+    Str time = datetime.tail;
+
+    int count = 0;
+    strcut_foreach(date, S("-"), cut) {
+        int64_t num = i64_from_str(cut.split);
+        switch (count) {
+            // year
+            case 0: {
+                if (!between(num, 0, 9999)) return false;
+            } break;
+
+            // month
+            case 1: {
+                if (!between(num, 1, 12)) return false;
+            } break;
+
+            // day
+            case 2: {
+                if (!between(num, 1, 31)) return false;
+            } break;
+
+            default:
+                return false;
+        }
+        count++;
+    }
+
+    count = 0;
+    strcut_foreach(time, S(":"), cut) {
+        int64_t num = i64_from_str(cut.split);
+        switch (count) {
+            // hour
+            case 0: {
+                if (!between(num, 0, 23)) return false;
+            } break;
+
+            // minute
+            case 1: {
+                if (!between(num, 0, 59)) return false;
+            } break;
+
+            // second
+            case 2: {
+                if (!between(num, 0, 59)) return false;
+            } break;
+
+            default:
+                return false;
+        }
+
+        count++;
+    }
+
+    return true;
+}
+
+
+// NOTE: Takes date in the format `yyyy-mm-dd[_HH[:MM[:SS]]]` and converts to ISO 8601 format
+// Eg. 2022-11-11, 2022-11-11_11, 2022-11-11_11:11, 2022-11-11_11:11:11 are all valid
 Str date_to_iso(Arena *arena, Str date) {
     // TODO: if only time is provided then use the current day as the date (how to detect its only time though?)
     // TODO: document this feature in the help/error messages
@@ -340,6 +287,40 @@ Str date_to_iso(Arena *arena, Str date) {
 
 }
 
+// NOTE: parses [+-]?[0-9]+.?[0-9]* into a price in the lowest currency denomination
+// defaults to an expense (negative) if no sign is provided
+// Eg.  123    => -12300
+//     -456    => -45600
+//       25.67 => -2567
+//     +42.11  =>  4211
+bool price_parse(Str price, int64_t *price_i64) {
+    Temp tmp = arena_temp();
+
+    char *price_cstr = str_to_cstr(tmp.arena, price);
+    char *endptr;
+    int64_t price_int = strtoll(price_cstr, &endptr, 10);
+    int64_t price_fract = 0;
+    if (endptr != price_cstr + price.length) {
+        if (*endptr != '.') {
+            return false;
+        }
+        price_fract = strtoll(endptr + 1, &endptr, 10);
+        if (endptr != price_cstr + price.length) {
+            return false;
+        }
+    }
+
+    *price_i64 = -1 * price_int * 100 + price_fract;
+
+    // treat as a gain rather than an expense
+    if (str_starts_with(price, S("+"))) {
+        *price_i64 = -*price_i64;
+    }
+
+    arena_temp_release(tmp);
+    return true;
+}
+
 
 bool command_add(Command *self, Str program_name, int argc, char **argv, sqlite3 *db) {
     unused(program_name);
@@ -354,9 +335,17 @@ bool command_add(Command *self, Str program_name, int argc, char **argv, sqlite3
         return false;
     }
 
-    // TODO: parse double to check if price is valid
-    Str price  = strlist_pop(&cli.pos_args);
-    Str tag    = strlist_pop(&cli.pos_args);
+    Temp tmp = arena_temp();
+
+    Str price_str  = strlist_pop(&cli.pos_args);
+    int64_t price;
+    if (!price_parse(price_str, &price)) {
+        log_error("invalid value for price: '%.*s'", SArg(price_str));
+        arena_temp_release(tmp);
+        return false;
+    }
+
+    Str tag  = strlist_pop(&cli.pos_args);
 
     StrBuilder args = {0};
 
@@ -368,71 +357,39 @@ bool command_add(Command *self, Str program_name, int argc, char **argv, sqlite3
     if (args.length > 0) args.length -= 1;  // pop off the last space
     Str info = sb_to_str(&args, .no_reset=true);
 
-    if (!db_check_and_insert_income(db)) return false;
-
     bool res = false;
     if (date->length != 0) {
-        Temp tmp = arena_temp();
-
         Str date_iso    = date_to_iso(tmp.arena, *date);
         if (date_iso.length == 0) { arena_temp_release(tmp); return false; }
 
         Str sql         = S("insert into expenses(price, tag, info, timestamp) values(?, ?, ?, ?);");
-        StrSpan to_bind = str_span(price, tag, info, date_iso);
+        // TODO: fix the TODO above db_prepare_and_run to not have to do this stupid shit
+        StrSpan to_bind = str_span(strf(tmp.arena, "%lld", price), tag, info, date_iso);
         res = db_prepare_and_run(db, sql, to_bind);
-
-        arena_temp_release(tmp);
     } else {
         Str sql         = S("insert into expenses(price, tag, info) values(?, ?, ?);");
-        StrSpan to_bind = str_span(price, tag, info);
+        // TODO: fix the TODO above db_prepare_and_run to not have to do this stupid shit
+        StrSpan to_bind = str_span(strf(tmp.arena, "%lld", price), tag, info);
         res = db_prepare_and_run(db, sql, to_bind);
     }
 
-    log_info("Inserted: %.*s, %.*s, '%.*s'", SArg(price), SArg(tag), SArg(info));
+    log_info("Inserted: %.*s, %.*s, '%.*s'", SArg(price_str), SArg(tag), SArg(info));
+    arena_temp_release(tmp);
     return res;
 }
 
 
-
-
-
-bool command_income(Command *self, Str program_name, int argc, char **argv, sqlite3 *db) {
-    Cli cli = {0};
-    bool *inc = cli_add_bool(S("inc"), S("increment income instead of setting it"), .aliases = str_span(S("i")), .cli = &cli);
-    Str *date = cli_add_str(S("date"), S("modify income for month (in yyyy-mm) [default: current]"),
-                                .aliases = str_span(S("d")), .cli = &cli);
-    if (!cli_parse_args(argc, argv, .help = self->help, .ignore_first=true, .cli = &cli)) return false;
-
-    if (cli.pos_args.length == 0) {
-        log_error("atleast 1 positional argument is required for command: '%.*s'", SArg(self->name));
-        return false;
-    }
-
-    Str income_str = cli.pos_args.head->string;
-
-    Str year = str_zero();
-    Str month = str_zero();
-    if (date->length != 0) {
-        year  = str_take(*date, str_find(*date, S("-")));
-        month = str_skip(*date, str_find(*date, S("-")) + 1);
-    } else {
-        todof("get current year and month");
-    }
-
-    return db_insert_income(db, year, month, income_str, *inc);
-
-    unused(program_name);
-}
 
 int list_expense(void *data, int cols, char **row, char **header) {
     unused(data);
     unused(header);
     assert(cols == 5);
     printf("[%s]\t", row[0]);
-    printf("%s\t", row[1]);
+
+    printf("%.2f\t", strtoll(row[1], NULL, 10)/100.0);
+
     printf("%s\t", row[2]);
 
-    // 2026-11-09 09:52:00
     if (row[3]) {
         printf("'%s'\t", row[3]);
     }
@@ -500,6 +457,7 @@ bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite
 }
 
 
+
 // TODO: add a way to delete multiple rows at once
 // TODO: add a way to clear fields like info
 bool command_edit(Command *self, Str program_name, int argc, char **argv, sqlite3 *db) {
@@ -508,7 +466,7 @@ bool command_edit(Command *self, Str program_name, int argc, char **argv, sqlite
 
     Cli cli = {0};
     bool *delete   = cli_add_bool(S("delete"), S("delete entry instead"),  .aliases = str_span(S("del")), .cli = &cli);
-    int64_t *price = cli_add_i64(S("price"), S("set price"), .aliases = str_span(S("p")), .cli = &cli);
+    Str *price     = cli_add_str(S("price"), S("set price"), .aliases = str_span(S("p")), .cli = &cli);
     Str *tag       = cli_add_str(S("tag"),   S("set tag"),   .aliases = str_span(S("t")), .cli = &cli);
     Str *info      = cli_add_str(S("info"),  S("set info"),  .aliases = str_span(S("i")), .cli = &cli);
     Str *date      = cli_add_str(S("date"),  S("set date"),  .aliases = str_span(S("d")), .cli = &cli);
@@ -540,6 +498,7 @@ bool command_edit(Command *self, Str program_name, int argc, char **argv, sqlite
 
         sb_push(&sql, S("update expenses set "));
 
+        int64_t price_scaled = 0;
         int price_index = 0;
         int tag_index = 0;
         int info_index = 0;
@@ -559,14 +518,17 @@ bool command_edit(Command *self, Str program_name, int argc, char **argv, sqlite
                 goto end;
             }
 
-            *price = i64_from_str(strlist_pop(all));
+            *price = strlist_pop(all);
             *tag   = strlist_pop(all);
             *info  = strlist_pop(all);
             *date  = strlist_pop(all);
         }
 
-        if (*price) {
+        if (price->length != 0) {
             sb_push(&sql, S("price = ? "));
+            if (!price_parse(*price, &price_scaled)) {
+                log_error("invalid value for price: '%.*s'", SArg(*price));
+            }
             price_index = count++;
         }
 
@@ -598,8 +560,8 @@ bool command_edit(Command *self, Str program_name, int argc, char **argv, sqlite
         Str sql_str = sb_to_str(&sql);
         if (sqlite3_prepare_v2(db, sql_str.data, sql_str.length, &stmt, NULL)) goto end;
 
-        if (*price) {
-            if (sqlite3_bind_int(stmt, price_index, *price)) goto end;
+        if (price->length != 0) {
+            if (sqlite3_bind_int(stmt, price_index, price_scaled)) goto end;
         }
         if (tag->length != 0) {
             if (sqlite3_bind_text(stmt, tag_index, tag->data, tag->length, SQLITE_STATIC)) goto end;
@@ -626,6 +588,17 @@ end:
 }
 
 
+bool command_sql(Command *self, Str program_name, int argc, char **argv, sqlite3 *db) {
+    Cli cli = {0};
+    if (!cli_parse_args(argc, argv, .help = self->help, .ignore_first=true, .cli = &cli)) return false;
+
+    todo();
+    unused(program_name);
+    unused(db);
+    return false;
+}
+
+
 bool command_import(Command *self, Str program_name, int argc, char **argv, sqlite3 *db) {
     bool result = false;
 
@@ -640,8 +613,6 @@ bool command_import(Command *self, Str program_name, int argc, char **argv, sqli
     Temp tmp = arena_temp();
     Str to_import = str_from_file(tmp.arena, cli.pos_args.head->string);
 
-    if (!db_check_and_insert_income(db)) goto end;
-
     sqlite3_stmt *stmt;
     Str sql = S("insert into expenses(price, tag, info, timestamp) values(?, ?, ?, ?);");
     if (sqlite3_prepare_v2(db, sql.data, sql.length, &stmt, NULL)) goto end;
@@ -650,26 +621,27 @@ bool command_import(Command *self, Str program_name, int argc, char **argv, sqli
     bool error = false;
     int line_count = 0;
     strcut_foreach_opt(to_import, S("\r\n"), Cut_Any, line) {
+        if (sqlite3_clear_bindings(stmt))      { error = true; continue; }
+
         if (line.split.length == 0) continue;
         line_count++;
 
         StrList fields = str_split(tmp.arena, line.split, S(","));
         if (fields.length < 2) {
-            error = true;
             log_error("expected at least 2 fields ('price' and 'tag') in line %d", line_count);
+            error = true;
             continue;
         }
 
         Str price_field = strlist_pop(&fields);
-        char *endptr;
-        char *price_cstr = str_to_cstr(tmp.arena, price_field);
-        double price = strtod(price_cstr, &endptr);
-        if (endptr != price_cstr + price_field.length) {
-            log_error("expected value of type float for field 'price' but got: '%.*s'", SArg(price_field));
+
+        int64_t price;
+        if (!price_parse(price_field, &price)) {
+            log_error("invalid value for price: '%.*s'", SArg(price_field));
+            error = true;
             continue;
         }
-
-        if (sqlite3_bind_double(stmt, 1, price)) { error = true; continue; }
+        if (sqlite3_bind_int(stmt, 1, price)) { error = true; continue; }
 
         Str tag_field = strlist_pop(&fields);
         if (sqlite3_bind_text(stmt, 2, tag_field.data, tag_field.length, SQLITE_STATIC)) { error = true; continue; }
@@ -683,12 +655,20 @@ bool command_import(Command *self, Str program_name, int argc, char **argv, sqli
 
         Str date_field = str_zero();
         if (fields.length != 0)     date_field = strlist_pop(&fields);
-        if (date_field.length == 0) date_field = date_to_iso(tmp.arena, S("now"));
+        if (date_field.length == 0) {
+            date_field = date_to_iso(tmp.arena, S("now"));
+        } else {
+            if (!date_validate(date_field)) {
+                log_error("invalid format for datetime in line: %d, '%.*s', must be in 'yyyy-mm-dd hh:mm:ss'",
+                          line_count, SArg(date_field));
+                error = true;
+                continue;
+            }
+        }
         if (sqlite3_bind_text(stmt, 4, date_field.data, date_field.length, SQLITE_STATIC)) { error = true; continue; }
 
         if (sqlite3_step(stmt) != SQLITE_DONE) { error = true; continue; }
         if (sqlite3_reset(stmt))               { error = true; continue; }
-        if (sqlite3_clear_bindings(stmt))      { error = true; continue; }
     }
 
     if (sqlite3_finalize(stmt) != SQLITE_OK) goto end;
@@ -707,7 +687,10 @@ int expense_to_csv(void *csv_, int cols, char **row, char **header) {
     unused(header);
 
     StrBuilder *csv = csv_;
-    for (size_t i = 1; i < cols - 1; i++) {
+
+    sb_pushf(csv, "%.2f,", strtoll(row[1], NULL, 10) / 100.0);
+
+    for (size_t i = 2; i < cols - 1; i++) {
         if (row[i]) sb_push(csv, row[i]);
         sb_push(csv, ",");
     }
@@ -782,12 +765,6 @@ int main(int argc, char **argv) {
             .func    = command_add,
         },
         {
-            .name    = S("income"),
-            .help    = S("income related"),
-            .aliases = str_span(S("i")),
-            .func    = command_income,
-        },
-        {
             .name    = S("stat"),
             .help    = S("show stats"),
             .aliases = str_span(S("s"), S("stats")),
@@ -804,6 +781,11 @@ int main(int argc, char **argv) {
             .help    = S("edit expenses (1st arg is the entry id to edit)"),
             .aliases = str_span(S("e")),
             .func    = command_edit,
+        },
+        {
+            .name    = S("sql"),
+            .help    = S("execute a SQL query on the database"),
+            .func    = command_sql,
         },
         {
             .name    = S("import"),
