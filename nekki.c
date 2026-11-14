@@ -47,7 +47,7 @@ bool db_init(Str db_name, sqlite3 **db) {
             "price integer not null,"
             "tag varchar not null,"
             "info varchar,"
-            "timestamp datetime default current_timestamp);";
+            "datetime datetime default current_timestamp);";
 
     char *error_msg;
 
@@ -327,6 +327,7 @@ bool command_add(Command *self, Str program_name, int argc, char **argv, sqlite3
     Cli cli = {0};
     Str *date = cli_add_str(S("date"), S("add expense date (in yyyy-mm-dd[_HH:MM:SS]) [default: current]"), 
                             .aliases=str_span(S("d")), .cli=&cli);
+    bool *defer = cli_add_bool(S("defer"), S("defer payment until next month"),  .aliases = str_span(S("df")), .cli = &cli);
 
     if (!cli_parse_args(argc, argv, .help = self->help, .ignore_first=true, .cli = &cli)) return false;
 
@@ -357,12 +358,16 @@ bool command_add(Command *self, Str program_name, int argc, char **argv, sqlite3
     if (args.length > 0) args.length -= 1;  // pop off the last space
     Str info = sb_to_str(&args, .no_reset=true);
 
+    if (*defer) {
+        todof("implement -defer");
+    }
+
     bool res = false;
     if (date->length != 0) {
         Str date_iso    = date_to_iso(tmp.arena, *date);
         if (date_iso.length == 0) { arena_temp_release(tmp); return false; }
 
-        Str sql         = S("insert into expenses(price, tag, info, timestamp) values(?, ?, ?, ?);");
+        Str sql         = S("insert into expenses(price, tag, info, datetime) values(?, ?, ?, ?);");
         // TODO: fix the TODO above db_prepare_and_run to not have to do this stupid shit
         StrSpan to_bind = str_span(strf(tmp.arena, "%lld", price), tag, info, date_iso);
         res = db_prepare_and_run(db, sql, to_bind);
@@ -386,7 +391,8 @@ int list_expense(void *data, int cols, char **row, char **header) {
     assert(cols == 5);
     printf("[%s]\t", row[0]);
 
-    printf("%.2f\t", strtoll(row[1], NULL, 10)/100.0);
+    double expense = strtoll(row[1], NULL, 10)/100.0;
+    printf("[%c] %.2f\t", expense < 0? '-': '+', expense < 0? -expense: expense);
 
     printf("%s\t", row[2]);
 
@@ -426,34 +432,59 @@ int list_expense(void *data, int cols, char **row, char **header) {
 
 
 bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite3 *db) {
+    unused(program_name);
+
+    bool result = false;
+    Temp tmp = arena_temp();
+
     Cli cli = {0};
     bool *left = cli_add_bool(S("left"), S("show unused income only"),  .aliases = str_span(S("l")), .cli = &cli);
     Str *month = cli_add_str(S("month"), S("list expenses for month (in yyyy-mm) [default: current]"),
-                                .aliases = str_span(S("m")), .cli = &cli);
-    if (!cli_parse_args(argc, argv, .help = self->help, .ignore_first=true, .cli = &cli)) return false;
+                             .aliases = str_span(S("m")), .cli = &cli);
+    Str *sort = cli_add_str(S("sort"), S("sort by: (price/tag/info/date[time])"), .value=S("datetime"),
+                            .aliases = str_span(S("s")), .cli = &cli);
+    bool *desc = cli_add_bool(S("desc"), S("sort in descending order"), .cli = &cli);
+
+    if (!cli_parse_args(argc, argv, .help = self->help, .executable=program_name, .ignore_first=true, .cli = &cli)) goto end;
 
     char *err;
-    // TODO: only show a specific month's data
-    // int ret = sqlite3_exec(db, "select * from expenses where timestamp like '2026-11-\%' escape '\\';", list_expense, NULL, &err);
-    int ret = sqlite3_exec(db, "select * from expenses order by timestamp;", list_expense, NULL, &err);
+    if (month->length != 0) {
+        todo();
+        // int ret = sqlite3_exec(db, "select * from expenses where datetime like '2026-11-\%' escape '\\';", list_expense, NULL, &err);
+    }
+
+    if (sort->length != 0) {
+        if (!str_eq_any_span(*sort, str_span(S("price"), S("tag"), S("info"), S("date"), S("datetime")))) {
+            log_error("invalid field to sort by, supported fields: price/tag/info/date[time]");
+            goto end;
+        }
+        if (str_eq(*sort, S("date"))) {
+            *sort = S("datetime");
+        }
+    }
+
+    Str sql;
+    if (*desc) {
+        sql = strf(tmp.arena, "select * from expenses order by %.*s desc;\0", SArg(*sort));
+    } else {
+        sql = strf(tmp.arena, "select * from expenses order by %.*s;\0", SArg(*sort));
+    }
+    int ret = sqlite3_exec(db, sql.data, list_expense, NULL, &err);
     assertf(ret == SQLITE_OK, "failed to run sql statement: %s", err);
 
     if (*left) {
-        Temp tmp = arena_temp();
         // Date date = get_current_date();
         // TODO: implement this
         // ret = sqlite3_exec(db, 
-        //         strf(tmp.arena, "select sum(price) from expenses where timestamp like '%d-%d-\%' escape '\\';", date.year, date.month),
+        //         strf(tmp.arena, "select sum(price) from expenses where datetime like '%d-%d-\%' escape '\\';", date.year, date.month),
         //         print_left, NULL, &err);
         // assertf(ret == SQLITE_OK, "failed to run sql statement: %s", err);
-        arena_temp_release(tmp);
     }
 
-    return true;
-
-    unused(program_name);
-    unused(argc);
-    unused(argv);
+    result = true;
+end:
+    arena_temp_release(tmp);
+    return result;
 }
 
 
@@ -551,7 +582,7 @@ bool command_edit(Command *self, Str program_name, int argc, char **argv, sqlite
                 goto end;
             }
             if (count > 1) sb_push(&sql, ",");
-            sb_push(&sql, S("timestamp = ? "));
+            sb_push(&sql, S("datetime = ? "));
             date_index = count++;
         }
 
@@ -614,7 +645,7 @@ bool command_import(Command *self, Str program_name, int argc, char **argv, sqli
     Str to_import = str_from_file(tmp.arena, cli.pos_args.head->string);
 
     sqlite3_stmt *stmt;
-    Str sql = S("insert into expenses(price, tag, info, timestamp) values(?, ?, ?, ?);");
+    Str sql = S("insert into expenses(price, tag, info, datetime) values(?, ?, ?, ?);");
     if (sqlite3_prepare_v2(db, sql.data, sql.length, &stmt, NULL)) goto end;
 
     // TODO: print proper error messages
