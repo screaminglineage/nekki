@@ -3,6 +3,7 @@
 // that from both command_add and command_import (this might require the TODO from db_prepare_and_run)
 // TODO: add proper help for all the commands
 // TODO: also init an arena and pass it into each function
+// TODO: rename `price` to `amount` instead
 
 
 #include <stdbool.h>
@@ -78,8 +79,6 @@ bool db_prepare_and_run(sqlite3 *db, Str sql, StrSpan to_bind) {
     }
 
     for (int i = 0; i < to_bind.length; i++) {
-        // TODO: is the SQLITE_STATIC lifetime here correct?
-        // TODO: is always binding text a good idea (even for integers)?
         err = sqlite3_bind_text(stmt, i + 1, to_bind.data[i].data, to_bind.data[i].length, SQLITE_STATIC);
         if (err) {
             migi_log(Log_Error, "Failed to bind parameter, %d, to statement", i + 1);
@@ -430,10 +429,134 @@ int list_expense(void *data, int cols, char **row, char **header) {
     return 0;
 }
 
-int print_left(void *data, int cols, char **row, char **header) {
-    printf("LEFT: %s\n", row[0]);
+// Taken and adapted from: https://iq.opengenus.org/tomohiko-sakamoto-algorithm/#gsc.tab=0
+// NOTE: 0 (Sunday) to 6 (Saturday)
+int day_of_week_for_date(Date date) {
+    int days[] = { 0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4 }; 
+    if (date.month < 3) date.year--;
+    return (date.year + date.year / 4 - date.year / 100 + date.year / 400 + days[date.month - 1] + date.day) % 7;
+}
+
+
+Date get_last_working_day_prev_month(Date date) {
+    Date result = {0};
+
+    result.year  = (date.month == 1)? date.year - 1: date.year;
+    result.month = (date.month == 1)? 12           : date.month - 1;
+
+    bool is_leap = ((result.year % 100 != 0) && (result.year % 4 == 0)) || (result.year % 400 == 0);
+    switch (result.month) {
+        case 2:
+            result.day = is_leap? 29: 28;
+        break;
+
+        case 4:
+        case 6:
+        case 9:
+        case 11:
+            result.day = 30;
+        break;
+
+        case 1:
+        case 3:
+        case 5:
+        case 7:
+        case 8:
+        case 10:
+        case 12:
+            result.day = 31;
+        break;
+
+        default:
+            migi_unreachable();
+    }
+
+    // subtract days for sunday or saturday
+    int day_of_week = day_of_week_for_date(result);
+    if (day_of_week == 0) {
+        result.day -= 2;
+    } else if (day_of_week == 6) {
+        result.day -= 1;
+    }
+    return result;
+}
+
+
+Date get_next_day(Date date) {
+    bool is_leap = ((date.year % 100 != 0) && (date.year % 4 == 0)) || (date.year % 400 == 0);
+    int last_day = 0;
+    switch (date.month) {
+        case 2:
+            last_day = is_leap? 29: 28;
+        break;
+
+        case 4:
+        case 6:
+        case 9:
+        case 11:
+            last_day = 30;
+        break;
+
+        case 1:
+        case 3:
+        case 5:
+        case 7:
+        case 8:
+        case 10:
+        case 12:
+            last_day = 31;
+        break;
+
+        default:
+            migi_unreachable();
+    }
+
+    Date result = {0};
+
+    if (date.day == last_day) {
+        result.day   = 1;
+        result.month = (date.month == 12)? 1            : date.month + 1;
+        result.year  = (date.month == 12)? date.year + 1: date.year;
+    } else {
+        result.day   = date.day + 1;
+        result.month = date.month;
+        result.year  = date.year;
+    }
+
+    return result;
+}
+
+
+void days_since_last_working_day_of_last_month(StrBuilder *sb, Date today) {
+    Date prev = get_last_working_day_prev_month(today);
+    Date next = get_next_day(today);
+
+    sb_pushf(sb, " where datetime >= '%d-%d-%d' and datetime < '%d-%d-%d'",
+        prev.year, prev.month, prev.day, next.year, next.month, next.day);
+}
+
+
+int write_left(void *writer_, int cols, char **row, char **header) {
+    unused(cols);
+    unused(header);
+    StrBuilder *writer = writer_;
+    if (row[0]) sb_push(writer, row[0]);
     return 0;
 }
+
+
+Str db_get_net_balance(Arena *arena, sqlite3 *db, Date date) {
+    StrBuilder sb = {.arena=arena};
+    sb_push(&sb, S("select sum(price) / 100.00 from expenses"));
+    days_since_last_working_day_of_last_month(&sb, date);
+    sb_push(&sb, ";");
+    sb_push_null(&sb);
+    Str sql = sb_to_str(&sb);
+
+    if (sqlite3_exec(db, sql.data, write_left, &sb, NULL) != SQLITE_OK) return str_zero();
+    return sb_to_str(&sb);
+}
+
 
 bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite3 *db) {
     unused(program_name);
@@ -442,19 +565,13 @@ bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite
     Temp tmp = arena_temp();
 
     Cli cli = {0};
-    bool *left = cli_add_bool(S("left"), S("show unused income only"),  .aliases = str_span(S("l")), .cli = &cli);
+    bool *net  = cli_add_bool(S("net"), S("show net total only"),  .aliases = str_span(S("n")), .cli = &cli);
     Str *month = cli_add_str(S("month"), S("list expenses for month (in yyyy-mm)"), .aliases = str_span(S("m")), .cli = &cli);
     Str *sort  = cli_add_str(S("sort"), S("sort by: (price/tag/info/date[time])"),
                              .value=S("datetime"), .aliases = str_span(S("s")), .cli = &cli);
     bool *desc = cli_add_bool(S("desc"), S("sort in descending order"), .cli = &cli);
 
     if (!cli_parse_args(argc, argv, .help = self->help, .executable=program_name, .ignore_first=true, .cli = &cli)) goto end;
-
-    char *err;
-    if (month->length != 0) {
-        todo();
-        // int ret = sqlite3_exec(db, "select * from expenses where datetime like '2026-11-\%' escape '\\';", list_expense, NULL, &err);
-    }
 
     if (sort->length != 0) {
         if (!str_eq_any_span(*sort, str_span(S("price"), S("tag"), S("info"), S("date"), S("datetime")))) {
@@ -466,28 +583,46 @@ bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite
         }
     }
 
-    StrBuilder sql = {.arena=tmp.arena};
-    sb_pushf(&sql, "select * from expenses order by %.*s", SArg(*sort));
+    Date date = get_current_date();
+    if (month->length != 0) {
+        StrCut cut = str_cut(*month, S("-"));
+        if (!cut.found) {
+            log_error("invalid month format: '%.*s', must be in yyyy-mm", SArg(*month));
+            goto end;
+        }
 
-    if (*desc) {
-        sb_push(&sql, S(" desc"));
+        date.year  = (int)i64_from_str(cut.head);
+        date.month = (int)i64_from_str(cut.tail);
+        date.day   = 30;
+
+        if (!between(date.year, 0, 9999) || !between(date.month, 1, 12)) {
+            log_error("invalid month format: '%.*s', must be in yyyy-mm", SArg(*month));
+            goto end;
+        }
     }
-    sb_push(&sql, S(";"));
-    sb_push_null(&sql);
 
-    Str sql_str = sb_to_str(&sql);
-    int ret = sqlite3_exec(db, sql_str.data, list_expense, NULL, &err);
-    assertf(ret == SQLITE_OK, "failed to run sql statement: %s", err);
+    Str net_balance = db_get_net_balance(tmp.arena, db, date);
 
-    if (*left) {
-        Date date = get_current_date();
-        // TODO: implement this
-        Str sql = strf(tmp.arena, "select sum(price) from expenses where datetime like '%d-%d-\%' escape '\\';\0", date.year, date.month);
-        ret = sqlite3_exec(db, 
-                sql.data,
-                print_left, NULL, &err);
-        assertf(ret == SQLITE_OK, "failed to run sql statement: %s", err);
+    if (!*net) {
+        StrBuilder sb = {.arena=tmp.arena};
+        sb_push(&sb, S("select * from expenses"));
+
+        days_since_last_working_day_of_last_month(&sb, date);
+
+        sb_pushf(&sb, " order by %.*s", SArg(*sort));
+        if (*desc) {
+            sb_push(&sb, S(" desc"));
+        }
+
+        sb_push(&sb, S(";"));
+        sb_push_null(&sb);
+
+        Str sql = sb_to_str(&sb);
+        log_debug("Running: '%.*s'", SArg(sql));
+        if (sqlite3_exec(db, sql.data, list_expense, NULL, NULL) != SQLITE_OK) goto end;
     }
+
+    if (net_balance.length != 0) printf("NET BALANCE: %.*s", SArg(net_balance));
 
     result = true;
 end:
@@ -499,6 +634,10 @@ end:
 
 // TODO: add a way to delete multiple rows at once
 // TODO: add a way to clear fields like info
+// TODO: add a flag `-id`/`-i` to take in the id to edit instead of taking it from a positional argument
+// Eg. edit -i 10 -price 40 -tag foo
+// TODO: make -delete take in a list of id's instead, -delete and -id should also be mutually exclusive
+// Eg. edit -delete=10,20,30
 bool command_edit(Command *self, Str program_name, int argc, char **argv, sqlite3 *db) {
     unused(program_name);
     bool result = false;
@@ -780,7 +919,6 @@ bool command_stat(Command *self, Str program_name, int argc, char **argv, sqlite
     unused(argc);
     unused(argv);
     unused(db);
-    todo();
     return false;
 }
 
