@@ -430,6 +430,10 @@ int list_expense(void *data, int cols, char **row, char **header) {
     return 0;
 }
 
+int print_left(void *data, int cols, char **row, char **header) {
+    printf("LEFT: %s\n", row[0]);
+    return 0;
+}
 
 bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite3 *db) {
     unused(program_name);
@@ -439,10 +443,9 @@ bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite
 
     Cli cli = {0};
     bool *left = cli_add_bool(S("left"), S("show unused income only"),  .aliases = str_span(S("l")), .cli = &cli);
-    Str *month = cli_add_str(S("month"), S("list expenses for month (in yyyy-mm) [default: current]"),
-                             .aliases = str_span(S("m")), .cli = &cli);
-    Str *sort = cli_add_str(S("sort"), S("sort by: (price/tag/info/date[time])"), .value=S("datetime"),
-                            .aliases = str_span(S("s")), .cli = &cli);
+    Str *month = cli_add_str(S("month"), S("list expenses for month (in yyyy-mm)"), .aliases = str_span(S("m")), .cli = &cli);
+    Str *sort  = cli_add_str(S("sort"), S("sort by: (price/tag/info/date[time])"),
+                             .value=S("datetime"), .aliases = str_span(S("s")), .cli = &cli);
     bool *desc = cli_add_bool(S("desc"), S("sort in descending order"), .cli = &cli);
 
     if (!cli_parse_args(argc, argv, .help = self->help, .executable=program_name, .ignore_first=true, .cli = &cli)) goto end;
@@ -463,22 +466,27 @@ bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite
         }
     }
 
-    Str sql;
+    StrBuilder sql = {.arena=tmp.arena};
+    sb_pushf(&sql, "select * from expenses order by %.*s", SArg(*sort));
+
     if (*desc) {
-        sql = strf(tmp.arena, "select * from expenses order by %.*s desc;\0", SArg(*sort));
-    } else {
-        sql = strf(tmp.arena, "select * from expenses order by %.*s;\0", SArg(*sort));
+        sb_push(&sql, S(" desc"));
     }
-    int ret = sqlite3_exec(db, sql.data, list_expense, NULL, &err);
+    sb_push(&sql, S(";"));
+    sb_push_null(&sql);
+
+    Str sql_str = sb_to_str(&sql);
+    int ret = sqlite3_exec(db, sql_str.data, list_expense, NULL, &err);
     assertf(ret == SQLITE_OK, "failed to run sql statement: %s", err);
 
     if (*left) {
-        // Date date = get_current_date();
+        Date date = get_current_date();
         // TODO: implement this
-        // ret = sqlite3_exec(db, 
-        //         strf(tmp.arena, "select sum(price) from expenses where datetime like '%d-%d-\%' escape '\\';", date.year, date.month),
-        //         print_left, NULL, &err);
-        // assertf(ret == SQLITE_OK, "failed to run sql statement: %s", err);
+        Str sql = strf(tmp.arena, "select sum(price) from expenses where datetime like '%d-%d-\%' escape '\\';\0", date.year, date.month);
+        ret = sqlite3_exec(db, 
+                sql.data,
+                print_left, NULL, &err);
+        assertf(ret == SQLITE_OK, "failed to run sql statement: %s", err);
     }
 
     result = true;
