@@ -4,6 +4,7 @@
 // TODO: add proper help for all the commands
 // TODO: also init an arena and pass it into each function
 // TODO: rename `price` to `amount` instead
+// TODO: import/export shouldnt convert the price from/to a double
 
 
 #include <stdbool.h>
@@ -211,7 +212,7 @@ bool date_validate(Str date_to_validate) {
 // Eg. 2022-11-11, 2022-11-11_11, 2022-11-11_11:11, 2022-11-11_11:11:11 are all valid
 Str date_to_iso(Arena *arena, Str date) {
     // TODO: if only time is provided then use the current day as the date (how to detect its only time though?)
-    // TODO: document this feature in the help/error messages
+    // TODO: document the today/now feature in the help/error messages
     if (str_eq(date, S("today")) || str_eq(date, S("now"))) {
 #if OS_WINDOWS
         SYSTEMTIME datetime_local, datetime_utc;
@@ -309,10 +310,10 @@ bool price_parse(Str price, int64_t *price_i64) {
         }
     }
 
-    *price_i64 = -1 * price_int * 100 + price_fract;
+    *price_i64 = price_int * 100 + price_fract;
 
-    // treat as a gain rather than an expense
-    if (str_starts_with(price, S("+"))) {
+    // treat no sign as a negative value
+    if (!(str_starts_with(price, S("+")) || str_starts_with(price, S("-")))) {
         *price_i64 = -*price_i64;
     }
 
@@ -527,11 +528,11 @@ Date get_next_day(Date date) {
 }
 
 
-void days_since_last_working_day_of_last_month(StrBuilder *sb, Date today) {
+void sql_filter_since_last_working_day_prev_month(StrBuilder *sb, Date today) {
     Date prev = get_last_working_day_prev_month(today);
     Date next = get_next_day(today);
 
-    sb_pushf(sb, " where datetime >= '%d-%d-%d' and datetime < '%d-%d-%d'",
+    sb_pushf(sb, " where datetime >= '%04d-%02d-%02d' and datetime < '%04d-%02d-%02d'",
         prev.year, prev.month, prev.day, next.year, next.month, next.day);
 }
 
@@ -548,7 +549,7 @@ int write_left(void *writer_, int cols, char **row, char **header) {
 Str db_get_net_balance(Arena *arena, sqlite3 *db, Date date) {
     StrBuilder sb = {.arena=arena};
     sb_push(&sb, S("select sum(price) / 100.00 from expenses"));
-    days_since_last_working_day_of_last_month(&sb, date);
+    sql_filter_since_last_working_day_prev_month(&sb, date);
     sb_push(&sb, ";");
     sb_push_null(&sb);
     Str sql = sb_to_str(&sb);
@@ -593,7 +594,7 @@ bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite
 
         date.year  = (int)i64_from_str(cut.head);
         date.month = (int)i64_from_str(cut.tail);
-        date.day   = 30;
+        date.day   = 30; // TODO: need to get the last working day of this month here instead
 
         if (!between(date.year, 0, 9999) || !between(date.month, 1, 12)) {
             log_error("invalid month format: '%.*s', must be in yyyy-mm", SArg(*month));
@@ -607,7 +608,7 @@ bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite
         StrBuilder sb = {.arena=tmp.arena};
         sb_push(&sb, S("select * from expenses"));
 
-        days_since_last_working_day_of_last_month(&sb, date);
+        sql_filter_since_last_working_day_prev_month(&sb, date);
 
         sb_pushf(&sb, " order by %.*s", SArg(*sort));
         if (*desc) {
@@ -632,10 +633,10 @@ end:
 
 
 
-// TODO: add a way to delete multiple rows at once
 // TODO: add a way to clear fields like info
 // TODO: add a flag `-id`/`-i` to take in the id to edit instead of taking it from a positional argument
 // Eg. edit -i 10 -price 40 -tag foo
+//     edit -i 11 -clear-info
 // TODO: make -delete take in a list of id's instead, -delete and -id should also be mutually exclusive
 // Eg. edit -delete=10,20,30
 bool command_edit(Command *self, Str program_name, int argc, char **argv, sqlite3 *db) {
@@ -658,10 +659,9 @@ bool command_edit(Command *self, Str program_name, int argc, char **argv, sqlite
         return false;
     }
 
-    // TODO: reserve the 0 ID before so that there is no ambiguity whether the user
-    // entered an ID of 0 or if the parsing failed
     int id = (int)i64_from_str(cli.pos_args.head->string);
-    // TODO: check that ID is valid
+    // TODO: check that ID is valid (sqlite never uses 0 as an automatic primary key,
+    // so if the above call fails and returns 0 there is no ambiguity)
     // if (!db_entry_exists(db, id)) return false;
 
     Temp tmp = arena_temp();
@@ -866,7 +866,12 @@ int expense_to_csv(void *csv_, int cols, char **row, char **header) {
 
     StrBuilder *csv = csv_;
 
-    sb_pushf(csv, "%.2f,", strtoll(row[1], NULL, 10) / 100.0);
+    double amount = strtoll(row[1], NULL, 10) / 100.0;
+    if (amount > 0) {
+        sb_pushf(csv, "+%.2f,", amount);
+    } else {
+        sb_pushf(csv, "-%.2f,", -amount);
+    }
 
     for (size_t i = 2; i < cols - 1; i++) {
         if (row[i]) sb_push(csv, row[i]);
@@ -913,12 +918,12 @@ bool command_export(Command *self, Str program_name, int argc, char **argv, sqli
 
 
 bool command_stat(Command *self, Str program_name, int argc, char **argv, sqlite3 *db) {
-    // TODO: sort expenditure by tag
     unused(self);
     unused(program_name);
     unused(argc);
     unused(argv);
     unused(db);
+    todof("sort expenditure by tag");
     return false;
 }
 
@@ -995,7 +1000,11 @@ int main(int argc, char **argv) {
 #endif
 
     Str program_name = str_from_cstr(shift_args(argc, argv));
-    assertf(argc != 0, "atleast 1 argument required");
+    if (argc == 0) {
+        // TODO: print commands and help here
+        log_error("%.*s: atleast 1 argument required", SArg(program_name));
+        goto end;
+    } 
 
     StrSpan args = {0};
     Str command = str_from_cstr(shift_args(argc, argv));
