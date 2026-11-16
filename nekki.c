@@ -2,8 +2,9 @@
 // TODO: make a function that takes the data and adds them to the expense table and call
 // that from both command_add and command_import (this might require the TODO from db_prepare_and_run)
 // TODO: add proper help for all the commands
-// TODO: also init an arena and pass it into each function
+// TODO: init an arena and pass it into each function
 // TODO: rename `price` to `amount` instead
+// TODO: add separate -date and -time options for 'edit' subcommand like 'list' subcommand
 
 
 #include <stdbool.h>
@@ -17,6 +18,15 @@
 
 #define MIGI_INCLUDE_FILESYSTEM
 #include "migi.h"
+
+int64_t i64_from_str(Str string) {
+    char *endptr;
+    // TODO: this is incorrect since strtoll expects a null terminated string
+    int64_t i64 = strtoll(string.data, &endptr, 10);
+    if (endptr != string.data + string.length) return 0;
+    return i64;
+}
+
 
 typedef struct Command Command;
 
@@ -110,9 +120,91 @@ bool db_prepare_and_run(sqlite3 *db, Str sql, StrSpan to_bind) {
 
 typedef struct {
     int16_t year;
-    int8_t month;
-    int8_t day;
+    int16_t month;
+    int16_t day;
 } Date;
+
+typedef struct {
+    int16_t hour;
+    int16_t min;
+    int16_t sec;
+} Time;
+
+typedef struct {
+    int16_t *data;
+    size_t length;
+} I16Span;
+
+
+// NOTE: parses yyyy-mm-dd 
+bool date_from_str(Str date_str, Date *date) {
+    *date = (Date){0};
+
+    int16_t *ptr = (int16_t *)date;
+    int count = 0;
+    strcut_foreach(date_str, S("-"), date_cut) {
+        if (count == 3) return false;
+        *ptr++ = (int16_t)i64_from_str(date_cut.split);
+        count++;
+    }
+    if (count < 3) false;
+
+    return true;
+}
+
+
+// NOTE: parses hh[:mm[:ss]][am/pm]
+bool time_from_str(Str time_str, Time *time) {
+    *time = (Time){0};
+
+    bool am = false;
+    bool pm = false;
+    if (str_ends_with(time_str, S("am")) || str_ends_with(time_str, S("AM"))) {
+        am = true;
+    }
+    if (str_ends_with(time_str, S("pm")) || str_ends_with(time_str, S("PM"))) {
+        pm = true;
+    }
+    if (am || pm) time_str = str_drop(time_str, 2);
+
+
+    int16_t *ptr = (int16_t *)time;
+    int count = 0;
+    strcut_foreach(time_str, S(":"), time_cut) {
+        if (count == 3) return false;
+        *ptr++ = (int16_t)i64_from_str(time_cut.split);
+        count++;
+    }
+
+    if (am && time->hour == 12) {
+        time->hour = 0;
+    } else if (pm && time->hour < 12) {
+        time->hour += 12;
+    }
+
+    return true;
+}
+
+
+void get_current_datetime(Date *date, Time *time) {
+#if OS_WINDOWS
+    SYSTEMTIME local_time;
+    GetLocalTime(&local_time);
+    *date = (Date){
+        .year  = local_time.wYear,
+        .month = (int8_t)local_time.wMonth,
+        .day   = (int8_t)local_time.wDay,
+    };
+    *time = (Time){
+        .hour = (int8_t)local_time.wHour,
+        .min  = (int8_t)local_time.wMinute,
+        .sec  = (int8_t)local_time.wSecond,
+    };
+#else
+    #error "implement function for platform"
+#endif
+
+}
 
 
 // TODO: this wrapper can probably be inlined wherever it is being used
@@ -132,14 +224,6 @@ Date get_current_date() {
 
 
 
-
-int64_t i64_from_str(Str string) {
-    char *endptr;
-    // TODO: this is incorrect since strtoll expects a null terminated string
-    int64_t i64 = strtoll(string.data, &endptr, 10);
-    if (endptr != string.data + string.length) return 0;
-    return i64;
-}
 
 
 // Validates whether date is in ISO 8601 format
@@ -207,10 +291,33 @@ bool date_validate(Str date_to_validate) {
 }
 
 
+Str datetime_to_iso(Arena *arena, Date date, Time time) {
+#if OS_WINDOWS
+    SYSTEMTIME datetime_local = {
+        .wYear  = (WORD)date.year,
+        .wMonth = (WORD)date.month,
+        .wDay   = (WORD)date.day,
+
+        .wHour   = (WORD)time.hour,
+        .wMinute = (WORD)time.min,
+        .wSecond = (WORD)time.sec,
+    };
+    SYSTEMTIME datetime_utc;
+    if (!TzSpecificLocalTimeToSystemTime(NULL, &datetime_local, &datetime_utc)) return str_zero();
+
+    return strf(arena, "%04d-%02d-%02d %02d:%02d:%02d",
+            datetime_utc.wYear, datetime_utc.wMonth, datetime_utc.wDay,
+            datetime_utc.wHour, datetime_utc.wMinute, datetime_utc.wSecond);
+#else
+#error "implement for platform"
+#endif
+
+}
+
+
 // NOTE: Takes date in the format `yyyy-mm-dd[_HH[:MM[:SS]]]` and converts to ISO 8601 format
 // Eg. 2022-11-11, 2022-11-11_11, 2022-11-11_11:11, 2022-11-11_11:11:11 are all valid
 Str date_to_iso(Arena *arena, Str date) {
-    // TODO: if only time is provided then use the current day as the date (how to detect its only time though?)
     // TODO: document the today/now feature in the help/error messages
     if (str_eq(date, S("today")) || str_eq(date, S("now"))) {
 #if OS_WINDOWS
@@ -226,7 +333,7 @@ Str date_to_iso(Arena *arena, Str date) {
 
         if (!TzSpecificLocalTimeToSystemTime(NULL, &datetime_local, &datetime_utc)) return str_zero();
 
-        return strf(arena, "%02d-%02d-%02d %02d:%02d:%02d",
+        return strf(arena, "%04d-%02d-%02d %02d:%02d:%02d",
                 datetime_utc.wYear, datetime_utc.wMonth, datetime_utc.wDay,
                 datetime_utc.wHour, datetime_utc.wMinute, datetime_utc.wSecond);
 #else
@@ -237,28 +344,23 @@ Str date_to_iso(Arena *arena, Str date) {
 
     StrCut datetime_cut = str_cut(date, S("_"));
 
-    typedef struct {
-        int32_t *data;
-        size_t length;
-    } I32Span;
-
-    I32Span date_parts = {
-        .data = arena_push(arena, int32_t, 3)
+    I16Span date_parts = {
+        .data = arena_push(arena, int16_t, 3)
     };
     strcut_foreach(datetime_cut.head, S("-"), date_cut) {
         if (date_parts.length == 3) return str_zero();
-        int num = (int)i64_from_str(date_cut.split);
+        int16_t num = (int16_t)i64_from_str(date_cut.split);
         span_push(&date_parts, num);
     }
     if (date_parts.length < 3) return str_zero();
 
-    I32Span time_parts = {
-        .data = arena_push(arena, int32_t, 3)
+    I16Span time_parts = {
+        .data = arena_push(arena, int16_t, 3)
     };
     if (datetime_cut.found) {
         strcut_foreach(datetime_cut.tail, S(":"), time_cut) {
             if (time_parts.length == 3) return str_zero();
-            int num = (int)i64_from_str(time_cut.split);
+            int16_t num = (int16_t)i64_from_str(time_cut.split);
             span_push(&time_parts, num);
         }
     }
@@ -277,7 +379,7 @@ Str date_to_iso(Arena *arena, Str date) {
     SYSTEMTIME datetime_utc;
     if (!TzSpecificLocalTimeToSystemTime(NULL, &datetime_local, &datetime_utc)) return str_zero();
 
-    return strf(arena, "%02d-%02d-%02d %02d:%02d:%02d",
+    return strf(arena, "%04d-%02d-%02d %02d:%02d:%02d",
             datetime_utc.wYear, datetime_utc.wMonth, datetime_utc.wDay,
             datetime_utc.wHour, datetime_utc.wMinute, datetime_utc.wSecond);
 #else
@@ -322,27 +424,38 @@ bool price_parse(Str price, int64_t *price_i64) {
 
 
 bool command_add(Command *self, Str program_name, int argc, char **argv, sqlite3 *db) {
+    bool result = false;
+    Temp tmp = arena_temp();
+
     unused(program_name);
     Cli cli = {0};
-    Str *date = cli_add_str(S("date"), S("add expense date (in yyyy-mm-dd[_HH:MM:SS]) [default: current]"), 
-                            .aliases=str_span(S("d")), .cli=&cli);
-    bool *defer = cli_add_bool(S("defer"), S("defer payment until next month"),  .aliases = str_span(S("df")), .cli = &cli);
+    Str *datetime = cli_add_str(S("datetime"), S("add expense date and time (in yyyy-mm-dd[_HH:MM:SS]) [default: now]"), 
+                                .aliases=str_span(S("dt")), .cli=&cli);
+
+    Str *date   = cli_add_str(S("date"), S("add expense date (in yyyy-mm-dd) [default: today]"), 
+                              .aliases=str_span(S("d")),  .cli=&cli);
+    Str *time   = cli_add_str(S("time"), S("add expense time (in hh[:mm[:ss]][am/pm]) [default: now]"), 
+                              .aliases=str_span(S("t")),  .cli=&cli);
+    bool *defer = cli_add_bool(S("defer"), S("defer payment until next month"), .aliases=str_span(S("df")), .cli=&cli);
 
     if (!cli_parse_args(argc, argv, .help = self->help, .ignore_first=true, .cli = &cli)) return false;
 
     if (cli.pos_args.length < 2) {
         log_error("atleast 2 arguments needed for command: '%.*s'", SArg(self->name));
-        return false;
+        goto end;
     }
 
-    Temp tmp = arena_temp();
+    if (datetime->length != 0 && (date->length != 0 || time->length != 0)) {
+        log_error("option '-%.*s' cannot be used when either of '-%.*s' or '-%.*s' is provided",
+                  SArg(cli_var_name(datetime)), SArg(cli_var_name(date)), SArg(cli_var_name(time)));
+        goto end;
+    } 
 
     Str price_str  = strlist_pop(&cli.pos_args);
     int64_t price;
     if (!price_parse(price_str, &price)) {
         log_error("invalid value for price: '%.*s'", SArg(price_str));
-        arena_temp_release(tmp);
-        return false;
+        goto end;
     }
 
     Str tag  = strlist_pop(&cli.pos_args);
@@ -361,25 +474,40 @@ bool command_add(Command *self, Str program_name, int argc, char **argv, sqlite3
         todof("implement -defer");
     }
 
-    bool res = false;
-    if (date->length != 0) {
-        Str date_iso    = date_to_iso(tmp.arena, *date);
-        if (date_iso.length == 0) { arena_temp_release(tmp); return false; }
-
-        Str sql         = S("insert into expenses(price, tag, info, datetime) values(?, ?, ?, ?);");
-        // TODO: fix the TODO above db_prepare_and_run to not have to do this stupid shit
-        StrSpan to_bind = str_span(strf(tmp.arena, "%lld", price), tag, info, date_iso);
-        res = db_prepare_and_run(db, sql, to_bind);
+    Str date_iso = {0};
+    if (datetime->length != 0) {
+        date_iso = date_to_iso(tmp.arena, *datetime);
     } else {
-        Str sql         = S("insert into expenses(price, tag, info) values(?, ?, ?);");
-        // TODO: fix the TODO above db_prepare_and_run to not have to do this stupid shit
-        StrSpan to_bind = str_span(strf(tmp.arena, "%lld", price), tag, info);
-        res = db_prepare_and_run(db, sql, to_bind);
-    }
+        Date date_num;
+        Time time_num;
+        get_current_datetime(&date_num, &time_num);
 
-    log_info("Inserted: %.*s, %.*s, '%.*s'", SArg(price_str), SArg(tag), SArg(info));
+        if (date->length != 0) {
+            if (!date_from_str(*date, &date_num)) {
+                log_error("invalid date format: '%.*s', must be in yyyy-mm-dd", SArg(*date));
+                goto end;
+            }
+
+        } 
+        if (time->length != 0) {
+            if (!time_from_str(*time, &time_num)) {
+                log_error("invalid time format: '%.*s', must be in hh[:mm[:ss]][am/pm]", SArg(*time));
+                goto end;
+            }
+        }
+        date_iso = datetime_to_iso(tmp.arena, date_num, time_num);
+    }
+    if (date_iso.length == 0) goto end;
+
+    Str sql = S("insert into expenses(price, tag, info, datetime) values(?, ?, ?, ?);");
+    // TODO: fix the TODO above db_prepare_and_run to not have to do this stupid shit
+    StrSpan to_bind = str_span(strf(tmp.arena, "%lld", price), tag, info, date_iso);
+    result = db_prepare_and_run(db, sql, to_bind);
+    log_debug("Inserted: %.*s, %.*s, '%.*s'", SArg(price_str), SArg(tag), SArg(info));
+
+end:
     arena_temp_release(tmp);
-    return res;
+    return result;
 }
 
 
@@ -432,6 +560,7 @@ int list_expense(void *display_time_in_utc_, int cols, char **row, char **header
 
     return 0;
 }
+
 
 // Taken and adapted from: https://iq.opengenus.org/tomohiko-sakamoto-algorithm/#gsc.tab=0
 // NOTE: 0 (Sunday) to 6 (Saturday)
@@ -525,6 +654,7 @@ Date get_next_day(Date date) {
     return result;
 }
 
+
 Date date_local_to_utc(Date local) {
     SYSTEMTIME datetime_local = (SYSTEMTIME){
         .wYear  = local.year,
@@ -541,6 +671,7 @@ Date date_local_to_utc(Date local) {
         .day   = (int8_t)datetime_utc.wDay,
     };
 }
+
 
 // NOTE: the `upto` date is not included in the filter it is an exclusive range
 void sql_filter_since_last_working_day_prev_month(StrBuilder *sb, Date upto) {
