@@ -4,7 +4,6 @@
 // TODO: add proper help for all the commands
 // TODO: also init an arena and pass it into each function
 // TODO: rename `price` to `amount` instead
-// TODO: import/export shouldnt convert the price from/to a double
 
 
 #include <stdbool.h>
@@ -443,53 +442,7 @@ int day_of_week_for_date(Date date) {
 }
 
 
-// TODO: `get_last_working_day_prev_month` and `get_last_working_day_current_month`
-// can be refactored as they are mostly same
-Date get_last_working_day_prev_month(Date date) {
-    Date result = {0};
-
-    result.year  = (date.month == 1)? date.year - 1: date.year;
-    result.month = (date.month == 1)? 12           : date.month - 1;
-
-    bool is_leap = ((result.year % 100 != 0) && (result.year % 4 == 0)) || (result.year % 400 == 0);
-    switch (result.month) {
-        case 2:
-            result.day = is_leap? 29: 28;
-        break;
-
-        case 4:
-        case 6:
-        case 9:
-        case 11:
-            result.day = 30;
-        break;
-
-        case 1:
-        case 3:
-        case 5:
-        case 7:
-        case 8:
-        case 10:
-        case 12:
-            result.day = 31;
-        break;
-
-        default:
-            migi_unreachable();
-    }
-
-    // subtract days for sunday or saturday
-    int day_of_week = day_of_week_for_date(result);
-    if (day_of_week == 0) {
-        result.day -= 2;
-    } else if (day_of_week == 6) {
-        result.day -= 1;
-    }
-    return result;
-}
-
-
-Date get_last_working_day_current_month(Date date) {
+Date last_working_day_of_month(Date date) {
     bool is_leap = ((date.year % 100 != 0) && (date.year % 4 == 0)) || (date.year % 400 == 0);
     switch (date.month) {
         case 2:
@@ -591,9 +544,15 @@ Date date_local_to_utc(Date local) {
 
 // NOTE: the `upto` date is not included in the filter it is an exclusive range
 void sql_filter_since_last_working_day_prev_month(StrBuilder *sb, Date upto) {
-    Date prev = date_local_to_utc(get_last_working_day_prev_month(upto));
+    Date prev_month = {
+        .year  = (upto.month == 1)? upto.year - 1: upto.year,
+        .month = (upto.month == 1)? 12           : upto.month - 1,
+        .day   = 1
+    };
+
+    prev_month = date_local_to_utc(last_working_day_of_month(prev_month));
     sb_pushf(sb, " where datetime >= '%04d-%02d-%02d' and datetime < '%04d-%02d-%02d'",
-        prev.year, prev.month, prev.day, upto.year, upto.month, upto.day);
+        prev_month.year, prev_month.month, prev_month.day, upto.year, upto.month, upto.day);
 }
 
 
@@ -649,8 +608,8 @@ bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite
         date = (Date){
             .year  = (WORD)i64_from_str(cut.head),
             .month = (int8_t)i64_from_str(cut.tail),
-            .day   = get_last_working_day_current_month(date).day,
         };
+        date = last_working_day_of_month(date);
 
         if (!between(date.year, 0, 9999) || !between(date.month, 1, 12) || !between(date.day, 1, 31)) {
             log_error("invalid month format: '%.*s', must be in yyyy-mm", SArg(*month));
@@ -882,8 +841,10 @@ bool command_import(Command *self, Str program_name, int argc, char **argv, sqli
 
         Str price_field = strlist_pop(&fields);
 
-        int64_t price;
-        if (!price_parse(price_field, &price)) {
+        const char *price_cstr = str_to_cstr(tmp.arena, price_field);
+        char *endptr;
+        int64_t price = strtoll(price_cstr, &endptr, 10);
+        if (endptr != price_cstr + price_field.length) {
             log_error("invalid value for price: '%.*s'", SArg(price_field));
             error = true;
             continue;
@@ -935,11 +896,11 @@ int expense_to_csv(void *csv_, int cols, char **row, char **header) {
 
     StrBuilder *csv = csv_;
 
-    double amount = strtoll(row[1], NULL, 10) / 100.0;
+    int64_t amount = strtoll(row[1], NULL, 10);
     if (amount > 0) {
-        sb_pushf(csv, "+%.2f,", amount);
+        sb_pushf(csv, "+%lld,", amount);
     } else {
-        sb_pushf(csv, "-%.2f,", -amount);
+        sb_pushf(csv, "-%lld,", -amount);
     }
 
     for (size_t i = 2; i < cols - 1; i++) {
