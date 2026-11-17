@@ -5,6 +5,9 @@
 // TODO: init an arena and pass it into each function
 // TODO: rename `price` to `amount` instead
 // TODO: add separate -date and -time options for 'edit' subcommand like 'list' subcommand
+// TODO: implement db_entry_exists
+// TODO: implement db_get_value, which can be used in db_entry_exists and also to implement
+// separate -date and -time options for the 'edit' subcommand
 
 
 #include <stdbool.h>
@@ -791,46 +794,69 @@ end:
 }
 
 
-
-// TODO: add a way to clear fields like info
-// TODO: add a flag `-id`/`-i` to take in the id to edit instead of taking it from a positional argument
-// Eg. edit -i 10 -price 40 -tag foo
-//     edit -i 11 -clear-info
-// TODO: make -delete take in a list of id's instead, -delete and -id should also be mutually exclusive
-// Eg. edit -delete=10,20,30
 bool command_edit(Command *self, Str program_name, int argc, char **argv, sqlite3 *db) {
     unused(program_name);
     bool result = false;
 
     Cli cli = {0};
-    bool *delete   = cli_add_bool(S("delete"), S("delete entry instead"),  .aliases = str_span(S("del")), .cli = &cli);
-    Str *price     = cli_add_str(S("price"), S("set price"), .aliases = str_span(S("p")), .cli = &cli);
-    Str *tag       = cli_add_str(S("tag"),   S("set tag"),   .aliases = str_span(S("t")), .cli = &cli);
-    Str *info      = cli_add_str(S("info"),  S("set info"),  .aliases = str_span(S("i")), .cli = &cli);
-    Str *date      = cli_add_str(S("date"),  S("set date"),  .aliases = str_span(S("d")), .cli = &cli);
-    StrList *all   = cli_add_list(S("all"),  S("edit all"),  .aliases = str_span(S("a")), .cli = &cli);
+    int64_t *id     = cli_add_i64(S("id"),    S("id to edit"), .aliases = str_span(S("i")),  .cli = &cli);
+    Str *price      = cli_add_str(S("price"), S("set price"),  .aliases = str_span(S("p")),  .cli = &cli);
+    Str *tag        = cli_add_str(S("tag"),   S("set tag"),    .aliases = str_span(S("t")),  .cli = &cli);
+    Str *info       = cli_add_str(S("info"),  S("set info"),   .aliases = str_span(S("in")), .cli = &cli);
+    Str *date       = cli_add_str(S("date"),  S("set date"),   .aliases = str_span(S("d")),  .cli = &cli);
+    StrList *all    = cli_add_list(S("all"),  S("edit all"),   .aliases = str_span(S("a")),  .cli = &cli);
+    StrList *delete = cli_add_list(S("delete"), S("delete entries"),  .aliases = str_span(S("del")), .cli = &cli);
 
+    bool *clear_info = cli_add_bool(S("clear-info"),  S("clear info field"),  .aliases = str_span(S("ci")), .cli = &cli);
 
     if (!cli_parse_args(argc, argv, .help = self->help, .ignore_first=true, .cli = &cli)) return false;
 
-    if (cli.pos_args.length != 1) {
-        log_error("expected at least 1 entry to %s", *delete? "delete": "edit");
+    if (cli_var_was_set(id) && cli_var_was_set(delete)) {
+        log_error("options: '-%.*s' and '-%.*s' are mutually exclusive",
+                SArg(cli_var_name(id)), SArg(cli_var_name(delete)));
         return false;
     }
 
-    int id = (int)i64_from_str(cli.pos_args.head->string);
+    if (!cli_var_was_set(id) && !cli_var_was_set(delete)) {
+        log_error("either of options: '-%.*s' and '-%.*s' is required",
+                SArg(cli_var_name(id)), SArg(cli_var_name(delete)));
+        return false;
+    }
+    
+    if (cli_var_was_set(info) && cli_var_was_set(clear_info)) {
+        log_error("options: '-%.*s' and '-%.*s' are mutually exclusive",
+                SArg(cli_var_name(info)), SArg(cli_var_name(clear_info)));
+        return false;
+    }
+
     // TODO: check that ID is valid (sqlite never uses 0 as an automatic primary key,
-    // so if the above call fails and returns 0 there is no ambiguity)
-    // if (!db_entry_exists(db, id)) return false;
+    // so there is no ambiguity if id is 0 initialized)
+    // if (!db_entry_exists(db, *id)) return false;
 
     Temp tmp = arena_temp();
     sqlite3_stmt *stmt = NULL;
 
-    int count = 1;
-    if (*delete) {
-        Str sql = S("delete from expenses where id = ?;");
-        if (sqlite3_prepare_v2(db, sql.data, sql.length, &stmt, NULL)) goto end;
-    } else {
+    if (delete->length != 0) {
+        StrBuilder sql = {.arena=tmp.arena};
+        sb_push(&sql, S("delete from expenses where id in ("));
+
+        int count = 0;
+        strlist_foreach(delete, del_id_node) {
+            int64_t del_id = i64_from_str(del_id_node->string);
+            // TODO: CHECK if (!db_entry_exists(db, del_id)) return false;
+
+            if (count > 0) sb_push(&sql, ",");
+            sb_push(&sql, del_id);
+            count++;
+        }
+        sb_push(&sql, ");");
+        sb_push_null(&sql);
+
+        log_debug("Running: %s", sql.data);
+        if (sqlite3_exec(db, sql.data, NULL, NULL, NULL) != SQLITE_OK) goto end;
+
+    } else if (*id != 0) {
+        int count = 1;
         StrBuilder sql = {0};
 
         sb_push(&sql, S("update expenses set "));
@@ -881,6 +907,11 @@ bool command_edit(Command *self, Str program_name, int argc, char **argv, sqlite
             info_index = count++;
         }
 
+        if (clear_info) {
+            if (count > 1) sb_push(&sql, ",");
+            sb_push(&sql, S("info = NULL "));
+        }
+
         if (date->length != 0) {
             *date = date_to_iso(tmp.arena, *date);
             if (date->length == 0) {
@@ -909,10 +940,10 @@ bool command_edit(Command *self, Str program_name, int argc, char **argv, sqlite
         if (date->length != 0) {
             if (sqlite3_bind_text(stmt, date_index, date->data, date->length, SQLITE_STATIC)) goto end;
         }
-    }
 
-    if (sqlite3_bind_int(stmt, count, id)) goto end;
-    if (sqlite3_step(stmt) == SQLITE_ERROR) goto end;
+        if (sqlite3_bind_int(stmt, count, *id)) goto end;
+        if (sqlite3_step(stmt) == SQLITE_ERROR) goto end;
+    }
 
     result = true;
 end:

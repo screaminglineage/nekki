@@ -4433,7 +4433,7 @@ static bool cli_parse_args_opt(int argc, char **argv, CliParseOpt opt) {
             cli_arg = cli_arg_by_name(opt.cli, key);
             if (!cli_arg) goto_end_with(false);
 
-            if (cli_arg->nargs > 0) {
+            if (cli_arg->nargs != 0) {
                 if (i + 1 == argc) {
                     migi_log(Log_Error, "expected argument after option: '%.*s'", SArg(key));
                     goto_end_with(false);
