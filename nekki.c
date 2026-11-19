@@ -9,6 +9,10 @@
 // TODO: implement db_get_value, which can be used in db_entry_exists and also to implement
 // separate -date and -time options for the 'edit' subcommand
 
+// TODO: implement a '-tag' flag for 'list' that only lists those that match
+// Eg. list -tag coffee
+//     list -tag=coffee,cashback,food
+
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -138,12 +142,66 @@ typedef struct {
     size_t length;
 } I16Span;
 
+typedef struct {
+    int16_t year;
+    int16_t month;
+    int16_t day;
+
+    int16_t hour;
+    int16_t min;
+    int16_t sec;
+} DateTime;
+
+typedef enum {
+    DateTime_Local = bit(0),
+    DateTime_Utc   = bit(1),
+} DateTimeOpt;
+
+DateTime datetime_now(DateTimeOpt flags) {
+#if OS_WINDOWS
+    SYSTEMTIME local_time;
+    if (flags & DateTime_Utc) {
+        GetSystemTime(&local_time);
+    } else if (flags & DateTime_Local) {
+        GetLocalTime(&local_time);
+    } else {
+        migi_unreachable();
+    }
+
+    return (DateTime){
+        .year  = local_time.wYear,
+        .month = local_time.wMonth,
+        .day   = local_time.wDay,
+        .hour  = local_time.wHour,
+        .min   = local_time.wMinute,
+        .sec   = local_time.wSecond,
+    };
+#else
+    #error "implement function for platform"
+#endif
+}
+
+
+void datetime_set_date(DateTime *datetime, Date date) {
+    datetime->year  = date.year;
+    datetime->month = date.month;
+    datetime->day   = date.day;
+}
+
+void datetime_set_time(DateTime *datetime, Time time) {
+    datetime->hour  = time.hour;
+    datetime->min   = time.min;
+    datetime->sec   = time.sec;
+}
+
 
 // NOTE: parses yyyy-mm-dd 
-bool date_from_str(Str date_str, Date *date) {
-    *date = (Date){0};
+bool date_from_str(Str date_str, DateTime *datetime) {
+    datetime->day   = 0;
+    datetime->month = 0;
+    datetime->year  = 0;
 
-    int16_t *ptr = (int16_t *)date;
+    int16_t *ptr = (int16_t *)datetime;
     int count = 0;
     strcut_foreach(date_str, S("-"), date_cut) {
         if (count == 3) return false;
@@ -157,8 +215,10 @@ bool date_from_str(Str date_str, Date *date) {
 
 
 // NOTE: parses hh[:mm[:ss]][am/pm]
-bool time_from_str(Str time_str, Time *time) {
-    *time = (Time){0};
+bool time_from_str(Str time_str, DateTime *datetime) {
+    datetime->hour = 0;
+    datetime->min  = 0;
+    datetime->sec  = 0;
 
     bool am = false;
     bool pm = false;
@@ -171,7 +231,7 @@ bool time_from_str(Str time_str, Time *time) {
     if (am || pm) time_str = str_drop(time_str, 2);
 
 
-    int16_t *ptr = (int16_t *)time;
+    int16_t *ptr = (int16_t *)datetime;
     int count = 0;
     strcut_foreach(time_str, S(":"), time_cut) {
         if (count == 3) return false;
@@ -179,53 +239,14 @@ bool time_from_str(Str time_str, Time *time) {
         count++;
     }
 
-    if (am && time->hour == 12) {
-        time->hour = 0;
-    } else if (pm && time->hour < 12) {
-        time->hour += 12;
+    if (am && datetime->hour == 12) {
+        datetime->hour = 0;
+    } else if (pm && datetime->hour < 12) {
+        datetime->hour += 12;
     }
 
     return true;
 }
-
-
-void get_current_datetime(Date *date, Time *time) {
-#if OS_WINDOWS
-    SYSTEMTIME local_time;
-    GetLocalTime(&local_time);
-    *date = (Date){
-        .year  = local_time.wYear,
-        .month = (int8_t)local_time.wMonth,
-        .day   = (int8_t)local_time.wDay,
-    };
-    *time = (Time){
-        .hour = (int8_t)local_time.wHour,
-        .min  = (int8_t)local_time.wMinute,
-        .sec  = (int8_t)local_time.wSecond,
-    };
-#else
-    #error "implement function for platform"
-#endif
-
-}
-
-
-// TODO: this wrapper can probably be inlined wherever it is being used
-Date get_current_date() {
-#if OS_WINDOWS
-    SYSTEMTIME local_time;
-    GetLocalTime(&local_time);
-    return (Date){
-        .year  = local_time.wYear,
-        .month = (int8_t)local_time.wMonth,
-        .day   = (int8_t)local_time.wDay,
-    };
-#else
-    #error "implement function for platform"
-#endif
-}
-
-
 
 
 
@@ -294,16 +315,15 @@ bool date_validate(Str date_to_validate) {
 }
 
 
-Str datetime_to_iso(Arena *arena, Date date, Time time) {
+Str datetime_to_iso(Arena *arena, DateTime datetime) {
 #if OS_WINDOWS
     SYSTEMTIME datetime_local = {
-        .wYear  = (WORD)date.year,
-        .wMonth = (WORD)date.month,
-        .wDay   = (WORD)date.day,
-
-        .wHour   = (WORD)time.hour,
-        .wMinute = (WORD)time.min,
-        .wSecond = (WORD)time.sec,
+        .wYear   = (WORD)datetime.year,
+        .wMonth  = (WORD)datetime.month,
+        .wDay    = (WORD)datetime.day,
+        .wHour   = (WORD)datetime.hour,
+        .wMinute = (WORD)datetime.min,
+        .wSecond = (WORD)datetime.sec,
     };
     SYSTEMTIME datetime_utc;
     if (!TzSpecificLocalTimeToSystemTime(NULL, &datetime_local, &datetime_utc)) return str_zero();
@@ -426,6 +446,7 @@ bool price_parse(Str price, int64_t *price_i64) {
 }
 
 
+// TODO: only convert datetime to UTC when inserting into table
 bool command_add(Command *self, Str program_name, int argc, char **argv, sqlite3 *db) {
     bool result = false;
     Temp tmp = arena_temp();
@@ -435,6 +456,7 @@ bool command_add(Command *self, Str program_name, int argc, char **argv, sqlite3
     Str *datetime = cli_add_str(S("datetime"), S("add expense date and time (in yyyy-mm-dd[_HH:MM:SS]) [default: now]"), 
                                 .aliases=str_span(S("dt")), .cli=&cli);
 
+    // BUG: passing the wrong value to `-date` doesnt show an error (`add 123 foo -d 12am`)
     Str *date   = cli_add_str(S("date"), S("add expense date (in yyyy-mm-dd) [default: today]"), 
                               .aliases=str_span(S("d")),  .cli=&cli);
     Str *time   = cli_add_str(S("time"), S("add expense time (in hh[:mm[:ss]][am/pm]) [default: now]"), 
@@ -481,24 +503,22 @@ bool command_add(Command *self, Str program_name, int argc, char **argv, sqlite3
     if (datetime->length != 0) {
         date_iso = date_to_iso(tmp.arena, *datetime);
     } else {
-        Date date_num;
-        Time time_num;
-        get_current_datetime(&date_num, &time_num);
+        DateTime datetime_ = datetime_now(DateTime_Local);
 
         if (date->length != 0) {
-            if (!date_from_str(*date, &date_num)) {
+            if (!date_from_str(*date, &datetime_)) {
                 log_error("invalid date format: '%.*s', must be in yyyy-mm-dd", SArg(*date));
                 goto end;
             }
 
-        } 
+        }
         if (time->length != 0) {
-            if (!time_from_str(*time, &time_num)) {
+            if (!time_from_str(*time, &datetime_)) {
                 log_error("invalid time format: '%.*s', must be in hh[:mm[:ss]][am/pm]", SArg(*time));
                 goto end;
             }
         }
-        date_iso = datetime_to_iso(tmp.arena, date_num, time_num);
+        date_iso = datetime_to_iso(tmp.arena, datetime_);
     }
     if (date_iso.length == 0) goto end;
 
@@ -564,139 +584,176 @@ int list_expense(void *display_time_in_utc_, int cols, char **row, char **header
     return 0;
 }
 
+typedef enum {
+    WeekDay_Sun   = 0,
+    WeekDay_Mon   = 1,
+    WeekDay_Tue   = 2,
+    WeekDay_Wed   = 3,
+    WeekDay_Thurs = 4,
+    WeekDay_Fri   = 5,
+    WeekDay_Sat   = 6,
+} WeekDay;
 
 // Taken and adapted from: https://iq.opengenus.org/tomohiko-sakamoto-algorithm/#gsc.tab=0
-// NOTE: 0 (Sunday) to 6 (Saturday)
-int day_of_week_for_date(Date date) {
+WeekDay day_of_week_for_date(DateTime datetime) {
     int days[] = { 0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4 }; 
-    if (date.month < 3) date.year--;
-    return (date.year + date.year / 4 - date.year / 100 + date.year / 400 + days[date.month - 1] + date.day) % 7;
+    if (datetime.month < 3) datetime.year--;
+    return (datetime.year + datetime.year / 4 - datetime.year / 100 + datetime.year / 400 + days[datetime.month - 1] + datetime.day) % 7;
 }
 
+typedef enum {
+    Month_Jan = 1,
+    Month_Feb = 2,
+    Month_Mar = 3,
+    Month_Apr = 4,
+    Month_May = 5,
+    Month_Jun = 6,
+    Month_Jul = 7,
+    Month_Aug = 8,
+    Month_Sep = 9,
+    Month_Oct = 10,
+    Month_Nov = 11,
+    Month_Dec = 12,
+} Month;
 
-Date last_working_day_of_month(Date date) {
-    bool is_leap = ((date.year % 100 != 0) && (date.year % 4 == 0)) || (date.year % 400 == 0);
-    switch (date.month) {
-        case 2:
-            date.day = is_leap? 29: 28;
+
+int16_t days_of_month(int year, Month month) {
+    bool is_leap = ((year % 100 != 0) && (year % 4 == 0)) || (year % 400 == 0);
+
+    switch (month) {
+        case Month_Feb:
+            return is_leap? 29: 28;
         break;
 
-        case 4:
-        case 6:
-        case 9:
-        case 11:
-            date.day = 30;
+        case Month_Apr:
+        case Month_Jun:
+        case Month_Sep:
+        case Month_Nov:
+            return 30;
         break;
 
-        case 1:
-        case 3:
-        case 5:
-        case 7:
-        case 8:
-        case 10:
-        case 12:
-            date.day = 31;
+        case Month_Jan:
+        case Month_Mar:
+        case Month_May:
+        case Month_Jul:
+        case Month_Aug:
+        case Month_Oct:
+        case Month_Dec:
+            return 31;
         break;
 
         default:
             migi_unreachable();
     }
+
+}
+
+DateTime get_prev_month(DateTime datetime) {
+    DateTime result = datetime;
+
+    result.year  = (datetime.month == Month_Jan)? datetime.year - 1: datetime.year,
+    result.month = (datetime.month == Month_Jan)? Month_Dec        : datetime.month - 1,
+    result.day   = 1;
+
+    return result;
+}
+
+
+int16_t last_working_day_of_month(DateTime datetime) {
+    datetime.day = days_of_month(datetime.year, datetime.month);
 
     // subtract days for sunday or saturday
-    int day_of_week = day_of_week_for_date(date);
-    if (day_of_week == 0) {
-        date.day -= 2;
-    } else if (day_of_week == 6) {
-        date.day -= 1;
+    WeekDay day_of_week = day_of_week_for_date(datetime);
+    if (day_of_week == WeekDay_Sun) {
+        datetime.day -= 2;
+    } else if (day_of_week == WeekDay_Sat) {
+        datetime.day -= 1;
     }
-    return date;
+    return datetime.day;
 }
 
+DateTime get_prev_day(DateTime datetime) {
+    DateTime result = datetime;
 
-Date get_next_day(Date date) {
-    bool is_leap = ((date.year % 100 != 0) && (date.year % 4 == 0)) || (date.year % 400 == 0);
-    int last_day = 0;
-    switch (date.month) {
-        case 2:
-            last_day = is_leap? 29: 28;
-        break;
-
-        case 4:
-        case 6:
-        case 9:
-        case 11:
-            last_day = 30;
-        break;
-
-        case 1:
-        case 3:
-        case 5:
-        case 7:
-        case 8:
-        case 10:
-        case 12:
-            last_day = 31;
-        break;
-
-        default:
-            migi_unreachable();
-    }
-
-    Date result = {0};
-
-    if (date.day == last_day) {
-        result.day   = 1;
-        result.month = (date.month == 12)? 1            : date.month + 1;
-        result.year  = (date.month == 12)? date.year + 1: date.year;
+    if (result.day == 1) {
+        result.year  = (datetime.month == Month_Jan)? datetime.year - 1: datetime.year;
+        result.month = (datetime.month == Month_Jan)? Month_Dec        : datetime.month - 1;
+        result.day   = (int16_t)days_of_month(result.year, result.month);
     } else {
-        result.day   = date.day + 1;
-        result.month = date.month;
-        result.year  = date.year;
+        result.day -= 1;
     }
 
     return result;
 }
 
 
-Date date_local_to_utc(Date local) {
+DateTime get_next_day(DateTime datetime) {
+    DateTime result = datetime;
+
+    int last_day = days_of_month(datetime.year, datetime.month);
+
+    if (datetime.day == last_day) {
+        result.day   = 1;
+        result.month = (datetime.month == Month_Dec)? Month_Jan        : datetime.month + 1;
+        result.year  = (datetime.month == Month_Dec)? datetime.year + 1: datetime.year;
+    } else {
+        result.day  += 1;
+    }
+
+    return result;
+}
+
+
+DateTime datetime_to_utc(DateTime local) {
+#if OS_WINDOWS
     SYSTEMTIME datetime_local = (SYSTEMTIME){
-        .wYear  = local.year,
-        .wMonth = local.month,
-        .wDay   = local.day,
+        .wYear   = local.year,
+        .wMonth  = local.month,
+        .wDay    = local.day,
+        .wHour   = local.hour,
+        .wMinute = local.min,
+        .wSecond = local.sec,
     };
 
     SYSTEMTIME datetime_utc;
-    if (!TzSpecificLocalTimeToSystemTime(NULL, &datetime_local, &datetime_utc)) return (Date){0};
+    if (!TzSpecificLocalTimeToSystemTime(NULL, &datetime_local, &datetime_utc)) return (DateTime){0};
 
-    return (Date){
+    return (DateTime){
         .year  = datetime_utc.wYear,
-        .month = (int8_t)datetime_utc.wMonth,
-        .day   = (int8_t)datetime_utc.wDay,
+        .month = datetime_utc.wMonth,
+        .day   = datetime_utc.wDay,
+        .hour  = datetime_utc.wHour,
+        .min   = datetime_utc.wMinute,
+        .sec   = datetime_utc.wSecond,
     };
+#else
+#error "implement function for platform"
+#endif
 }
 
-
-// NOTE: the `upto` date is not included in the filter it is an exclusive range
-void sql_filter_since_last_working_day_prev_month(StrBuilder *sb, Date upto) {
-    Date prev_month = {
-        .year  = (upto.month == 1)? upto.year - 1: upto.year,
-        .month = (upto.month == 1)? 12           : upto.month - 1,
-        .day   = 1
-    };
-
-    prev_month = date_local_to_utc(last_working_day_of_month(prev_month));
-    sb_pushf(sb, " where datetime >= '%04d-%02d-%02d' and datetime < '%04d-%02d-%02d'",
-        prev_month.year, prev_month.month, prev_month.day, upto.year, upto.month, upto.day);
+void sql_push_datetime(StrBuilder *sql, DateTime datetime) {
+    sb_pushf(sql, "'%04d-%02d-%02d %02d:%02d:%02d'",
+            datetime.year, datetime.month, datetime.day,
+            datetime.hour, datetime.min, datetime.sec);
 }
 
+// NOTE: this is an exclusive range: `[start, end)`
+void sql_push_datetime_range(StrBuilder *sql, DateTime start, DateTime end) {
+    sb_push(sql, " where datetime >= ");
+    sql_push_datetime(sql, datetime_to_utc(start));
+    sb_push(sql, " and datetime < ");
+    sql_push_datetime(sql, datetime_to_utc(end));
+}
 
-int write_left(void *writer_, int cols, char **row, char **header) {
+int write_output(void *writer_, int cols, char **row, char **header) {
     unused(cols);
     unused(header);
     StrBuilder *writer = writer_;
     if (row[0]) sb_push(writer, row[0]);
     return 0;
 }
+
+
 
 
 bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite3 *db) {
@@ -710,9 +767,10 @@ bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite
     Str *month = cli_add_str(S("month"), S("list expenses for month (in yyyy-mm)"), .aliases = str_span(S("m")), .cli = &cli);
     Str *sort  = cli_add_str(S("sort"), S("sort by: (price/tag/info/date[time])"),
                              .value=S("datetime"), .aliases = str_span(S("s")), .cli = &cli);
-    bool *desc = cli_add_bool(S("desc"), S("sort in descending order"), .cli = &cli);
-    bool *all  = cli_add_bool(S("all"), S("list out all entries"), .aliases = str_span(S("a")), .cli = &cli);
-    bool *utc  = cli_add_bool(S("utc"), S("display time in UTC"), .cli = &cli);
+    bool *desc  = cli_add_bool(S("desc"), S("sort in descending order"), .cli = &cli);
+    bool *all   = cli_add_bool(S("all"), S("list out all entries"), .aliases = str_span(S("a")), .cli = &cli);
+    bool *utc   = cli_add_bool(S("utc"), S("display time in UTC"), .cli = &cli);
+    bool *today = cli_add_bool(S("today"), S("filter entries from today"), .aliases = str_span(S("t")), .cli = &cli);
 
     if (!cli_parse_args(argc, argv, .help = self->help, .executable=program_name, .ignore_first=true, .cli = &cli)) goto end;
 
@@ -731,7 +789,24 @@ bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite
         goto end;
     }
 
-    Date date = get_next_day(get_current_date());
+    if (*all && *today) {
+        log_error("options '-%.*s' and '-%.*s' are mutually exclusive", SArg(cli_var_name(all)), SArg(cli_var_name(today)));
+        goto end;
+    }
+
+    if (month->length != 0 && *today) {
+        log_error("options '-%.*s' and '-%.*s' are mutually exclusive", SArg(cli_var_name(month)), SArg(cli_var_name(today)));
+        goto end;
+    }
+
+    DateTime now = datetime_now(DateTime_Local);
+    datetime_set_time(&now, (Time){0});
+
+    DateTime range_start = get_prev_month(now);
+    range_start.day = last_working_day_of_month(range_start);
+
+    DateTime range_end = get_next_day(now);
+
     if (month->length != 0) {
         StrCut cut = str_cut(*month, S("-"));
         if (!cut.found) {
@@ -739,50 +814,55 @@ bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite
             goto end;
         }
 
-        date = (Date){
-            .year  = (WORD)i64_from_str(cut.head),
-            .month = (int8_t)i64_from_str(cut.tail),
+        DateTime month_datetime = {
+            .year  = (int16_t)i64_from_str(cut.head),
+            .month = (int16_t)i64_from_str(cut.tail),
         };
-        date = last_working_day_of_month(date);
 
-        if (!between(date.year, 0, 9999) || !between(date.month, 1, 12) || !between(date.day, 1, 31)) {
+        if (!between(month_datetime.year, 0, 9999) ||
+            !between(month_datetime.month, 1, 12)) {
             log_error("invalid month format: '%.*s', must be in yyyy-mm", SArg(*month));
             goto end;
         }
 
-        date = date_local_to_utc(date);
-        if (date.year == 0) goto end;
+        range_start = get_prev_month(month_datetime);
+        range_start.day  = last_working_day_of_month(range_start);
+
+        range_end = month_datetime;
+        range_end.day = last_working_day_of_month(month_datetime);
     }
+
+    if (*today) {
+        range_start = now;
+    }
+
+    StrBuilder sql = {.arena=tmp.arena};
 
     Str net_balance = {0};
     {
-        StrBuilder sb = {.arena=tmp.arena};
-        sb_push(&sb, S("select sum(price) / 100.00 from expenses"));
-        if (!*all) sql_filter_since_last_working_day_prev_month(&sb, date);
-        sb_push(&sb, ";");
-        sb_push_null(&sb);
-        Str sql = sb_to_str(&sb);
-        if (sqlite3_exec(db, sql.data, write_left, &sb, NULL) != SQLITE_OK) goto end;
-        net_balance = sb_to_str(&sb);
+        sb_push(&sql, S("select sum(price) / 100.00 from expenses"));
+        if (!*all) sql_push_datetime_range(&sql, range_start, range_end);
+        sb_push(&sql, ";");
+        sb_push_null(&sql);
+
+        Str sql_str = sb_to_str(&sql);
+        if (sqlite3_exec(db, sql_str.data, write_output, &sql, NULL) != SQLITE_OK) goto end;
+        net_balance = sb_to_str(&sql);
     }
 
     if (!*net) {
-        StrBuilder sb = {.arena=tmp.arena};
-        sb_push(&sb, S("select * from expenses"));
+        sb_push(&sql, S("select * from expenses"));
+        if (!*all) sql_push_datetime_range(&sql, range_start, range_end);
+        sb_pushf(&sql, " order by %.*s", SArg(*sort));
 
-        if (!*all) sql_filter_since_last_working_day_prev_month(&sb, date);
+        if (*desc) sb_push(&sql, S(" desc"));
 
-        sb_pushf(&sb, " order by %.*s", SArg(*sort));
-        if (*desc) {
-            sb_push(&sb, S(" desc"));
-        }
+        sb_push(&sql, S(";"));
+        sb_push_null(&sql);
 
-        sb_push(&sb, S(";"));
-        sb_push_null(&sb);
-
-        Str sql = sb_to_str(&sb);
-        log_debug("Running: '%.*s'", SArg(sql));
-        if (sqlite3_exec(db, sql.data, list_expense, utc, NULL) != SQLITE_OK) goto end;
+        Str sql_str = sb_to_str(&sql);
+        log_debug("Running: '%.*s'", SArg(sql_str));
+        if (sqlite3_exec(db, sql_str.data, list_expense, utc, NULL) != SQLITE_OK) goto end;
     }
 
     if (net_balance.length != 0) printf("NET BALANCE: %.*s", SArg(net_balance));
@@ -901,15 +981,10 @@ bool command_edit(Command *self, Str program_name, int argc, char **argv, sqlite
             tag_index = count++;
         }
 
-        if (info->length != 0) {
+        if (*clear_info || info->length != 0) {
             if (count > 1) sb_push(&sql, ",");
             sb_push(&sql, S("info = ? "));
             info_index = count++;
-        }
-
-        if (clear_info) {
-            if (count > 1) sb_push(&sql, ",");
-            sb_push(&sql, S("info = NULL "));
         }
 
         if (date->length != 0) {
@@ -936,6 +1011,9 @@ bool command_edit(Command *self, Str program_name, int argc, char **argv, sqlite
         }
         if (info->length != 0) {
             if (sqlite3_bind_text(stmt, info_index, info->data, info->length, SQLITE_STATIC)) goto end;
+        }
+        if (*clear_info) {
+            if (sqlite3_bind_null(stmt, info_index)) goto end;
         }
         if (date->length != 0) {
             if (sqlite3_bind_text(stmt, date_index, date->data, date->length, SQLITE_STATIC)) goto end;
