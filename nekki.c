@@ -208,7 +208,7 @@ bool date_from_str(Str date_str, DateTime *datetime) {
         *ptr++ = (int16_t)i64_from_str(date_cut.split);
         count++;
     }
-    if (count < 3) false;
+    if (count < 3) return false;
 
     return true;
 }
@@ -456,7 +456,6 @@ bool command_add(Command *self, Str program_name, int argc, char **argv, sqlite3
     Str *datetime = cli_add_str(S("datetime"), S("add expense date and time (in yyyy-mm-dd[_HH:MM:SS]) [default: now]"), 
                                 .aliases=str_span(S("dt")), .cli=&cli);
 
-    // BUG: passing the wrong value to `-date` doesnt show an error (`add 123 foo -d 12am`)
     Str *date   = cli_add_str(S("date"), S("add expense date (in yyyy-mm-dd) [default: today]"), 
                               .aliases=str_span(S("d")),  .cli=&cli);
     Str *time   = cli_add_str(S("time"), S("add expense time (in hh[:mm[:ss]][am/pm]) [default: now]"), 
