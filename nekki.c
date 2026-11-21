@@ -9,10 +9,6 @@
 // TODO: implement db_get_value, which can be used in db_entry_exists and also to implement
 // separate -date and -time options for the 'edit' subcommand
 
-// TODO: implement a '-tag' flag for 'list' that only lists those that match
-// Eg. list -tag coffee
-//     list -tag=coffee,cashback,food
-
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -107,8 +103,6 @@ bool db_prepare_and_run(sqlite3 *db, Str sql, StrSpan to_bind) {
         err = sqlite3_step(stmt);
     } while (err == SQLITE_ROW);
 
-    // TODO: does this return value need to be checked again since the error
-    // from sqlite3_step is being checked regardless?
     sqlite3_finalize(stmt);
 
     if (err != SQLITE_DONE) {
@@ -125,31 +119,25 @@ bool db_prepare_and_run(sqlite3 *db, Str sql, StrSpan to_bind) {
     (span)->data[(span)->length++] = (item)
 
 
+// NOTE: the order and size of elements matters in this struct
 typedef struct {
-    int16_t year;
-    int16_t month;
-    int16_t day;
-} Date;
+    union {
+        struct {
+            int16_t year;
+            int16_t month;
+            int16_t day;
+        };
+        int16_t date[3];
+    };
 
-typedef struct {
-    int16_t hour;
-    int16_t min;
-    int16_t sec;
-} Time;
-
-typedef struct {
-    int16_t *data;
-    size_t length;
-} I16Span;
-
-typedef struct {
-    int16_t year;
-    int16_t month;
-    int16_t day;
-
-    int16_t hour;
-    int16_t min;
-    int16_t sec;
+    union {
+        struct {
+            int16_t hour;
+            int16_t min;
+            int16_t sec; 
+        };
+        int16_t time[3];
+    };
 } DateTime;
 
 typedef enum {
@@ -182,31 +170,16 @@ DateTime datetime_now(DateTimeOpt flags) {
 }
 
 
-void datetime_set_date(DateTime *datetime, Date date) {
-    datetime->year  = date.year;
-    datetime->month = date.month;
-    datetime->day   = date.day;
-}
-
-void datetime_set_time(DateTime *datetime, Time time) {
-    datetime->hour  = time.hour;
-    datetime->min   = time.min;
-    datetime->sec   = time.sec;
-}
-
-
 // NOTE: parses yyyy-mm-dd 
 bool date_from_str(Str date_str, DateTime *datetime) {
     datetime->day   = 0;
     datetime->month = 0;
     datetime->year  = 0;
 
-    int16_t *ptr = (int16_t *)datetime;
     int count = 0;
     strcut_foreach(date_str, S("-"), date_cut) {
         if (count == 3) return false;
-        *ptr++ = (int16_t)i64_from_str(date_cut.split);
-        count++;
+        datetime->date[count++] = (int16_t)i64_from_str(date_cut.split);
     }
     if (count < 3) return false;
 
@@ -231,12 +204,10 @@ bool time_from_str(Str time_str, DateTime *datetime) {
     if (am || pm) time_str = str_drop(time_str, 2);
 
 
-    int16_t *ptr = (int16_t *)datetime;
     int count = 0;
     strcut_foreach(time_str, S(":"), time_cut) {
         if (count == 3) return false;
-        *ptr++ = (int16_t)i64_from_str(time_cut.split);
-        count++;
+        datetime->time[count++] = (int16_t)i64_from_str(time_cut.split);
     }
 
     if (am && datetime->hour == 12) {
@@ -314,274 +285,6 @@ bool date_validate(Str date_to_validate) {
     return true;
 }
 
-
-Str datetime_to_iso(Arena *arena, DateTime datetime) {
-#if OS_WINDOWS
-    SYSTEMTIME datetime_local = {
-        .wYear   = (WORD)datetime.year,
-        .wMonth  = (WORD)datetime.month,
-        .wDay    = (WORD)datetime.day,
-        .wHour   = (WORD)datetime.hour,
-        .wMinute = (WORD)datetime.min,
-        .wSecond = (WORD)datetime.sec,
-    };
-    SYSTEMTIME datetime_utc;
-    if (!TzSpecificLocalTimeToSystemTime(NULL, &datetime_local, &datetime_utc)) return str_zero();
-
-    return strf(arena, "%04d-%02d-%02d %02d:%02d:%02d",
-            datetime_utc.wYear, datetime_utc.wMonth, datetime_utc.wDay,
-            datetime_utc.wHour, datetime_utc.wMinute, datetime_utc.wSecond);
-#else
-#error "implement for platform"
-#endif
-
-}
-
-
-// NOTE: Takes date in the format `yyyy-mm-dd[_HH[:MM[:SS]]]` and converts to ISO 8601 format
-// Eg. 2022-11-11, 2022-11-11_11, 2022-11-11_11:11, 2022-11-11_11:11:11 are all valid
-Str date_to_iso(Arena *arena, Str date) {
-    // TODO: document the today/now feature in the help/error messages
-    if (str_eq(date, S("today")) || str_eq(date, S("now"))) {
-#if OS_WINDOWS
-        SYSTEMTIME datetime_local, datetime_utc;
-        GetLocalTime(&datetime_local);
-
-        if (str_eq(date, S("today"))) {
-            datetime_local.wHour         = 0;
-            datetime_local.wMinute       = 0;
-            datetime_local.wSecond       = 0;
-            datetime_local.wMilliseconds = 0;
-        }
-
-        if (!TzSpecificLocalTimeToSystemTime(NULL, &datetime_local, &datetime_utc)) return str_zero();
-
-        return strf(arena, "%04d-%02d-%02d %02d:%02d:%02d",
-                datetime_utc.wYear, datetime_utc.wMonth, datetime_utc.wDay,
-                datetime_utc.wHour, datetime_utc.wMinute, datetime_utc.wSecond);
-#else
-#error "implement for platform"
-#endif
-
-    }
-
-    StrCut datetime_cut = str_cut(date, S("_"));
-
-    I16Span date_parts = {
-        .data = arena_push(arena, int16_t, 3)
-    };
-    strcut_foreach(datetime_cut.head, S("-"), date_cut) {
-        if (date_parts.length == 3) return str_zero();
-        int16_t num = (int16_t)i64_from_str(date_cut.split);
-        span_push(&date_parts, num);
-    }
-    if (date_parts.length < 3) return str_zero();
-
-    I16Span time_parts = {
-        .data = arena_push(arena, int16_t, 3)
-    };
-    if (datetime_cut.found) {
-        strcut_foreach(datetime_cut.tail, S(":"), time_cut) {
-            if (time_parts.length == 3) return str_zero();
-            int16_t num = (int16_t)i64_from_str(time_cut.split);
-            span_push(&time_parts, num);
-        }
-    }
-
-
-#if OS_WINDOWS
-    SYSTEMTIME datetime_local = {
-        .wYear  = (WORD)date_parts.data[0],
-        .wMonth = (WORD)date_parts.data[1],
-        .wDay   = (WORD)date_parts.data[2],
-
-        .wHour   = (WORD)time_parts.data[0],
-        .wMinute = (WORD)time_parts.data[1],
-        .wSecond = (WORD)time_parts.data[2],
-    };
-    SYSTEMTIME datetime_utc;
-    if (!TzSpecificLocalTimeToSystemTime(NULL, &datetime_local, &datetime_utc)) return str_zero();
-
-    return strf(arena, "%04d-%02d-%02d %02d:%02d:%02d",
-            datetime_utc.wYear, datetime_utc.wMonth, datetime_utc.wDay,
-            datetime_utc.wHour, datetime_utc.wMinute, datetime_utc.wSecond);
-#else
-#error "implement for platform"
-#endif
-
-}
-
-// NOTE: parses [+-]?[0-9]+.?[0-9]* into a price in the lowest currency denomination
-// defaults to an expense (negative) if no sign is provided
-// Eg.  123    => -12300
-//     -456    => -45600
-//       25.67 => -2567
-//     +42.11  =>  4211
-bool price_parse(Str price, int64_t *price_i64) {
-    Temp tmp = arena_temp();
-
-    char *price_cstr = str_to_cstr(tmp.arena, price);
-    char *endptr;
-    int64_t price_int = strtoll(price_cstr, &endptr, 10);
-    int64_t price_fract = 0;
-    if (endptr != price_cstr + price.length) {
-        if (*endptr != '.') {
-            return false;
-        }
-        price_fract = strtoll(endptr + 1, &endptr, 10);
-        if (endptr != price_cstr + price.length) {
-            return false;
-        }
-    }
-
-    *price_i64 = price_int * 100 + price_fract;
-
-    // treat no sign as a negative value
-    if (!(str_starts_with(price, S("+")) || str_starts_with(price, S("-")))) {
-        *price_i64 = -*price_i64;
-    }
-
-    arena_temp_release(tmp);
-    return true;
-}
-
-
-// TODO: only convert datetime to UTC when inserting into table
-bool command_add(Command *self, Str program_name, int argc, char **argv, sqlite3 *db) {
-    bool result = false;
-    Temp tmp = arena_temp();
-
-    unused(program_name);
-    Cli cli = {0};
-    Str *datetime = cli_add_str(S("datetime"), S("add expense date and time (in yyyy-mm-dd[_HH:MM:SS]) [default: now]"), 
-                                .aliases=str_span(S("dt")), .cli=&cli);
-
-    Str *date   = cli_add_str(S("date"), S("add expense date (in yyyy-mm-dd) [default: today]"), 
-                              .aliases=str_span(S("d")),  .cli=&cli);
-    Str *time   = cli_add_str(S("time"), S("add expense time (in hh[:mm[:ss]][am/pm]) [default: now]"), 
-                              .aliases=str_span(S("t")),  .cli=&cli);
-    bool *defer = cli_add_bool(S("defer"), S("defer payment until next month"), .aliases=str_span(S("df")), .cli=&cli);
-
-    if (!cli_parse_args(argc, argv, .help = self->help, .ignore_first=true, .cli = &cli)) return false;
-
-    if (cli.pos_args.length < 2) {
-        log_error("atleast 2 arguments needed for command: '%.*s'", SArg(self->name));
-        goto end;
-    }
-
-    if (datetime->length != 0 && (date->length != 0 || time->length != 0)) {
-        log_error("option '-%.*s' cannot be used when either of '-%.*s' or '-%.*s' is provided",
-                  SArg(cli_var_name(datetime)), SArg(cli_var_name(date)), SArg(cli_var_name(time)));
-        goto end;
-    } 
-
-    Str price_str  = strlist_pop(&cli.pos_args);
-    int64_t price;
-    if (!price_parse(price_str, &price)) {
-        log_error("invalid value for price: '%.*s'", SArg(price_str));
-        goto end;
-    }
-
-    Str tag  = strlist_pop(&cli.pos_args);
-
-    StrBuilder args = {0};
-
-    strlist_foreach(&cli.pos_args, node) {
-        Str arg = node->string;
-        sb_push(&args, arg);
-        sb_push_char(&args, ' ');
-    }
-    if (args.length > 0) args.length -= 1;  // pop off the last space
-    Str info = sb_to_str(&args, .no_reset=true);
-
-    if (*defer) {
-        todof("implement -defer");
-    }
-
-    Str date_iso = {0};
-    if (datetime->length != 0) {
-        date_iso = date_to_iso(tmp.arena, *datetime);
-    } else {
-        DateTime datetime_ = datetime_now(DateTime_Local);
-
-        if (date->length != 0) {
-            if (!date_from_str(*date, &datetime_)) {
-                log_error("invalid date format: '%.*s', must be in yyyy-mm-dd", SArg(*date));
-                goto end;
-            }
-
-        }
-        if (time->length != 0) {
-            if (!time_from_str(*time, &datetime_)) {
-                log_error("invalid time format: '%.*s', must be in hh[:mm[:ss]][am/pm]", SArg(*time));
-                goto end;
-            }
-        }
-        date_iso = datetime_to_iso(tmp.arena, datetime_);
-    }
-    if (date_iso.length == 0) goto end;
-
-    Str sql = S("insert into expenses(price, tag, info, datetime) values(?, ?, ?, ?);");
-    // TODO: fix the TODO above db_prepare_and_run to not have to do this stupid shit
-    StrSpan to_bind = str_span(strf(tmp.arena, "%lld", price), tag, info, date_iso);
-    result = db_prepare_and_run(db, sql, to_bind);
-    log_debug("Inserted: %.*s, %.*s, '%.*s'", SArg(price_str), SArg(tag), SArg(info));
-
-end:
-    arena_temp_release(tmp);
-    return result;
-}
-
-
-
-int list_expense(void *display_time_in_utc_, int cols, char **row, char **header) {
-    unused(header);
-
-    bool *display_time_in_utc = display_time_in_utc_;
-    assert(cols == 5);
-    printf("[%s]\t", row[0]);
-
-    double expense = strtoll(row[1], NULL, 10)/100.0;
-    printf("[%c] %.2f\t", expense < 0? '-': '+', expense < 0? -expense: expense);
-
-    printf("%s\t", row[2]);
-
-    if (row[3]) {
-        printf("'%s'\t", row[3]);
-    }
-
-    Temp tmp = arena_temp();
-    Str datetime_iso = str_from_cstr(row[4]);
-    StrList elems = str_split_opt(tmp.arena, datetime_iso, S("- :"), Split_Any);
-    assertf(elems.length == 6, "ISO time is fucked!");
-
-#if OS_WINDOWS
-    SYSTEMTIME datetime = {0};
-    datetime.wYear   = (WORD)i64_from_str(strlist_pop(&elems));
-    datetime.wMonth  = (WORD)i64_from_str(strlist_pop(&elems));
-    datetime.wDay    = (WORD)i64_from_str(strlist_pop(&elems));
-    datetime.wHour   = (WORD)i64_from_str(strlist_pop(&elems));
-    datetime.wMinute = (WORD)i64_from_str(strlist_pop(&elems));
-    datetime.wSecond = (WORD)i64_from_str(strlist_pop(&elems));
-
-    if (!*display_time_in_utc) {
-        SYSTEMTIME datetime_local;
-        bool res = SystemTimeToTzSpecificLocalTime(NULL, &datetime, &datetime_local);
-        assert(res == true);
-        datetime = datetime_local;
-    }
-    printf("%04d-%02d-%02d %02d:%02d:%02d",
-        datetime.wYear, datetime.wMonth, datetime.wDay,
-        datetime.wHour, datetime.wMinute, datetime.wSecond);
-#else
-#error "implement function for platform"
-#endif
-    arena_temp_release(tmp);
-
-    printf("\n");
-
-    return 0;
-}
 
 typedef enum {
     WeekDay_Sun   = 0,
@@ -730,6 +433,263 @@ DateTime datetime_to_utc(DateTime local) {
 #endif
 }
 
+
+DateTime datetime_to_local(DateTime utc) {
+#if OS_WINDOWS
+    SYSTEMTIME datetime_utc = (SYSTEMTIME){
+        .wYear   = utc.year,
+        .wMonth  = utc.month,
+        .wDay    = utc.day,
+        .wHour   = utc.hour,
+        .wMinute = utc.min,
+        .wSecond = utc.sec,
+    };
+
+    SYSTEMTIME datetime_local;
+    bool res = SystemTimeToTzSpecificLocalTime(NULL, &datetime_utc, &datetime_local);
+    assert(res = true);
+
+    return (DateTime){
+        .year  = datetime_local.wYear,
+        .month = datetime_local.wMonth,
+        .day   = datetime_local.wDay,
+        .hour  = datetime_local.wHour,
+        .min   = datetime_local.wMinute,
+        .sec   = datetime_local.wSecond,
+    };
+#else
+#error "implement function for platform"
+#endif
+}
+
+
+Str datetime_to_iso(Arena *arena, DateTime datetime) {
+#if OS_WINDOWS
+    SYSTEMTIME datetime_local = {
+        .wYear   = (WORD)datetime.year,
+        .wMonth  = (WORD)datetime.month,
+        .wDay    = (WORD)datetime.day,
+        .wHour   = (WORD)datetime.hour,
+        .wMinute = (WORD)datetime.min,
+        .wSecond = (WORD)datetime.sec,
+    };
+    SYSTEMTIME datetime_utc;
+    if (!TzSpecificLocalTimeToSystemTime(NULL, &datetime_local, &datetime_utc)) return str_zero();
+
+    return strf(arena, "%04d-%02d-%02d %02d:%02d:%02d",
+            datetime_utc.wYear, datetime_utc.wMonth, datetime_utc.wDay,
+            datetime_utc.wHour, datetime_utc.wMinute, datetime_utc.wSecond);
+#else
+#error "implement for platform"
+#endif
+
+}
+
+
+// TODO: remove this function
+// NOTE: Takes date in the format `yyyy-mm-dd[_HH[:MM[:SS]]]` and converts to ISO 8601 format
+// Eg. 2022-11-11, 2022-11-11_11, 2022-11-11_11:11, 2022-11-11_11:11:11 are all valid
+Str date_parse_to_iso(Arena *arena, Str date) {
+    // TODO: document the today/now feature in the help/error messages
+    if (str_eq(date, S("today")) || str_eq(date, S("now"))) {
+#if OS_WINDOWS
+        SYSTEMTIME datetime_local, datetime_utc;
+        GetLocalTime(&datetime_local);
+
+        if (str_eq(date, S("today"))) {
+            datetime_local.wHour         = 0;
+            datetime_local.wMinute       = 0;
+            datetime_local.wSecond       = 0;
+            datetime_local.wMilliseconds = 0;
+        }
+
+        if (!TzSpecificLocalTimeToSystemTime(NULL, &datetime_local, &datetime_utc)) return str_zero();
+
+        return strf(arena, "%04d-%02d-%02d %02d:%02d:%02d",
+                datetime_utc.wYear, datetime_utc.wMonth, datetime_utc.wDay,
+                datetime_utc.wHour, datetime_utc.wMinute, datetime_utc.wSecond);
+#else
+#error "implement for platform"
+#endif
+
+    }
+
+    typedef struct {
+        int16_t *data;
+        size_t length;
+    } I16Span;
+
+    StrCut datetime_cut = str_cut(date, S("_"));
+
+    I16Span date_parts = {
+        .data = arena_push(arena, int16_t, 3)
+    };
+    strcut_foreach(datetime_cut.head, S("-"), date_cut) {
+        if (date_parts.length == 3) return str_zero();
+        int16_t num = (int16_t)i64_from_str(date_cut.split);
+        span_push(&date_parts, num);
+    }
+    if (date_parts.length < 3) return str_zero();
+
+    I16Span time_parts = {
+        .data = arena_push(arena, int16_t, 3)
+    };
+    if (datetime_cut.found) {
+        strcut_foreach(datetime_cut.tail, S(":"), time_cut) {
+            if (time_parts.length == 3) return str_zero();
+            int16_t num = (int16_t)i64_from_str(time_cut.split);
+            span_push(&time_parts, num);
+        }
+    }
+
+
+#if OS_WINDOWS
+    SYSTEMTIME datetime_local = {
+        .wYear  = (WORD)date_parts.data[0],
+        .wMonth = (WORD)date_parts.data[1],
+        .wDay   = (WORD)date_parts.data[2],
+
+        .wHour   = (WORD)time_parts.data[0],
+        .wMinute = (WORD)time_parts.data[1],
+        .wSecond = (WORD)time_parts.data[2],
+    };
+    SYSTEMTIME datetime_utc;
+    if (!TzSpecificLocalTimeToSystemTime(NULL, &datetime_local, &datetime_utc)) return str_zero();
+
+    return strf(arena, "%04d-%02d-%02d %02d:%02d:%02d",
+            datetime_utc.wYear, datetime_utc.wMonth, datetime_utc.wDay,
+            datetime_utc.wHour, datetime_utc.wMinute, datetime_utc.wSecond);
+#else
+#error "implement for platform"
+#endif
+
+}
+
+
+// NOTE: parses [+-]?[0-9]+.?[0-9]* into a price in the lowest currency denomination
+// defaults to an expense (negative) if no sign is provided
+// Eg.  123    => -12300
+//     -456    => -45600
+//       25.67 => -2567
+//     +42.11  =>  4211
+bool price_parse(Str price, int64_t *price_i64) {
+    Temp tmp = arena_temp();
+
+    char *price_cstr = str_to_cstr(tmp.arena, price);
+    char *endptr;
+    int64_t price_int = strtoll(price_cstr, &endptr, 10);
+    int64_t price_fract = 0;
+    if (endptr != price_cstr + price.length) {
+        if (*endptr != '.') {
+            return false;
+        }
+        price_fract = strtoll(endptr + 1, &endptr, 10);
+        if (endptr != price_cstr + price.length) {
+            return false;
+        }
+    }
+
+    *price_i64 = price_int * 100 + price_fract;
+
+    // treat no sign as a negative value
+    if (!(str_starts_with(price, S("+")) || str_starts_with(price, S("-")))) {
+        *price_i64 = -*price_i64;
+    }
+
+    arena_temp_release(tmp);
+    return true;
+}
+
+
+// TODO: only convert datetime to UTC when inserting into table
+bool command_add(Command *self, Str program_name, int argc, char **argv, sqlite3 *db) {
+    bool result = false;
+    Temp tmp = arena_temp();
+
+    unused(program_name);
+    Cli cli = {0};
+    Str *datetime = cli_add_str(S("datetime"), S("add expense date and time (in yyyy-mm-dd[_HH:MM:SS]) [default: now]"), 
+                                .aliases=str_span(S("dt")), .cli=&cli);
+
+    Str *date   = cli_add_str(S("date"), S("add expense date (in yyyy-mm-dd) [default: today]"), 
+                              .aliases=str_span(S("d")),  .cli=&cli);
+    Str *time   = cli_add_str(S("time"), S("add expense time (in hh[:mm[:ss]][am/pm]) [default: now]"), 
+                              .aliases=str_span(S("t")),  .cli=&cli);
+    bool *defer = cli_add_bool(S("defer"), S("defer payment until next month"), .aliases=str_span(S("df")), .cli=&cli);
+
+    if (!cli_parse_args(argc, argv, .help = self->help, .ignore_first=true, .cli = &cli)) return false;
+
+    if (cli.pos_args.length < 2) {
+        log_error("atleast 2 arguments needed for command: '%.*s'", SArg(self->name));
+        goto end;
+    }
+
+    if (datetime->length != 0 && (date->length != 0 || time->length != 0)) {
+        log_error("option '-%.*s' cannot be used when either of '-%.*s' or '-%.*s' is provided",
+                  SArg(cli_var_name(datetime)), SArg(cli_var_name(date)), SArg(cli_var_name(time)));
+        goto end;
+    } 
+
+    Str price_str  = strlist_pop(&cli.pos_args);
+    int64_t price;
+    if (!price_parse(price_str, &price)) {
+        log_error("invalid value for price: '%.*s'", SArg(price_str));
+        goto end;
+    }
+
+    Str tag  = strlist_pop(&cli.pos_args);
+
+    StrBuilder args = {0};
+
+    strlist_foreach(&cli.pos_args, node) {
+        Str arg = node->string;
+        sb_push(&args, arg);
+        sb_push_char(&args, ' ');
+    }
+    if (args.length > 0) args.length -= 1;  // pop off the last space
+    Str info = sb_to_str(&args, .no_reset=true);
+
+    if (*defer) {
+        todof("implement -defer");
+    }
+
+    Str date_iso = {0};
+    if (datetime->length != 0) {
+        date_iso = date_parse_to_iso(tmp.arena, *datetime);
+    } else {
+        DateTime datetime_ = datetime_now(DateTime_Local);
+
+        if (date->length != 0) {
+            if (!date_from_str(*date, &datetime_)) {
+                log_error("invalid date format: '%.*s', must be in yyyy-mm-dd", SArg(*date));
+                goto end;
+            }
+
+        }
+        if (time->length != 0) {
+            if (!time_from_str(*time, &datetime_)) {
+                log_error("invalid time format: '%.*s', must be in hh[:mm[:ss]][am/pm]", SArg(*time));
+                goto end;
+            }
+        }
+        date_iso = datetime_to_iso(tmp.arena, datetime_);
+    }
+    if (date_iso.length == 0) goto end;
+
+    Str sql = S("insert into expenses(price, tag, info, datetime) values(?, ?, ?, ?);");
+    // TODO: fix the TODO above db_prepare_and_run to not have to do this stupid shit
+    StrSpan to_bind = str_span(strf(tmp.arena, "%lld", price), tag, info, date_iso);
+    result = db_prepare_and_run(db, sql, to_bind);
+    log_debug("Inserted: %.*s, %.*s, '%.*s'", SArg(price_str), SArg(tag), SArg(info));
+
+end:
+    arena_temp_release(tmp);
+    return result;
+}
+
+
+
+
 void sql_push_datetime(StrBuilder *sql, DateTime datetime) {
     sb_pushf(sql, "'%04d-%02d-%02d %02d:%02d:%02d'",
             datetime.year, datetime.month, datetime.day,
@@ -738,21 +698,65 @@ void sql_push_datetime(StrBuilder *sql, DateTime datetime) {
 
 // NOTE: this is an exclusive range: `[start, end)`
 void sql_push_datetime_range(StrBuilder *sql, DateTime start, DateTime end) {
-    sb_push(sql, " where datetime >= ");
+    sb_push(sql, " datetime >= ");
     sql_push_datetime(sql, datetime_to_utc(start));
     sb_push(sql, " and datetime < ");
     sql_push_datetime(sql, datetime_to_utc(end));
 }
 
-int write_output(void *writer_, int cols, char **row, char **header) {
-    unused(cols);
-    unused(header);
-    StrBuilder *writer = writer_;
-    if (row[0]) sb_push(writer, row[0]);
-    return 0;
+
+void print_expenses(sqlite3_stmt *stmt, bool display_time_in_utc) {
+    assert(sqlite3_data_count(stmt) == 5);
+
+    printf("[%s]\t", sqlite3_column_text(stmt, 0));
+
+    double expense = sqlite3_column_int(stmt, 1)/100.0;
+    printf("[%c] %.2f\t", expense < 0? '-': '+', expense < 0? -expense: expense);
+
+    printf("%s\t", sqlite3_column_text(stmt, 2));
+
+    if (sqlite3_column_type(stmt, 3) != SQLITE_NULL) {
+        printf("'%s'\t", sqlite3_column_text(stmt, 3));
+    }
+
+    // TODO: is it safe to cast the return value (unsigned char *) to char *?
+    const char *datetime_cstr = (const char *)sqlite3_column_text(stmt, 4);
+
+    Str datetime_iso = str_from_cstr(datetime_cstr);
+    StrCut cut = str_cut(datetime_iso, S(" "));
+    assertf(cut.found, "ISO time is fucked!");
+
+    DateTime datetime = {0};
+    date_from_str(cut.head, &datetime);
+    time_from_str(cut.tail, &datetime);
+
+    if (!display_time_in_utc) datetime = datetime_to_local(datetime);
+
+    printf("%04d-%02d-%02d %02d:%02d:%02d",
+        datetime.year, datetime.month, datetime.day,
+        datetime.hour, datetime.min, datetime.sec);
+
+    printf("\n");
 }
 
 
+// NOTE: returns the total number of parameters to be bound
+int sql_push_filters(StrBuilder *sql, bool all, StrList tags, DateTime start, DateTime end) {
+    if (!all) {
+        sb_push(sql, S(" where"));
+        sql_push_datetime_range(sql, start, end);
+
+        if (tags.length != 0) {
+            sb_push(sql, S(" and ("));
+            for (size_t i = 0; i < tags.length - 1; i++) {
+                sb_push(sql, S(" tag = ? OR"));
+            }
+            sb_push(sql, S(" tag = ?)"));
+        }
+    }
+
+    return tags.length;
+}
 
 
 bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite3 *db) {
@@ -769,7 +773,9 @@ bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite
     bool *desc  = cli_add_bool(S("desc"), S("sort in descending order"), .cli = &cli);
     bool *all   = cli_add_bool(S("all"), S("list out all entries"), .aliases = str_span(S("a")), .cli = &cli);
     bool *utc   = cli_add_bool(S("utc"), S("display time in UTC"), .cli = &cli);
-    bool *today = cli_add_bool(S("today"), S("filter entries from today"), .aliases = str_span(S("t")), .cli = &cli);
+    bool *today = cli_add_bool(S("today"), S("filter entries from today"), .aliases = str_span(S("td")), .cli = &cli);
+
+    StrList *tag = cli_add_list(S("tag"), S("filter by tags"), .aliases = str_span(S("t")), .cli = &cli);
 
     if (!cli_parse_args(argc, argv, .help = self->help, .executable=program_name, .ignore_first=true, .cli = &cli)) goto end;
 
@@ -793,13 +799,18 @@ bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite
         goto end;
     }
 
+    if (*all && tag->length != 0) {
+        log_error("options '-%.*s' and '-%.*s' are mutually exclusive", SArg(cli_var_name(all)), SArg(cli_var_name(tag)));
+        goto end;
+    }
+
     if (month->length != 0 && *today) {
         log_error("options '-%.*s' and '-%.*s' are mutually exclusive", SArg(cli_var_name(month)), SArg(cli_var_name(today)));
         goto end;
     }
 
     DateTime now = datetime_now(DateTime_Local);
-    datetime_set_time(&now, (Time){0});
+    mem_clear_array(now.time, array_len(now.time));
 
     DateTime range_start = get_prev_month(now);
     range_start.day = last_working_day_of_month(range_start);
@@ -837,23 +848,37 @@ bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite
 
     StrBuilder sql = {.arena=tmp.arena};
 
-    Str net_balance = {0};
+    double net_balance = 0;
     {
-        sb_push(&sql, S("select sum(price) / 100.00 from expenses"));
-        if (!*all) sql_push_datetime_range(&sql, range_start, range_end);
+        sb_push(&sql, S("select sum(price) from expenses"));
+        int params = sql_push_filters(&sql, *all, *tag, range_start, range_end);
         sb_push(&sql, ";");
         sb_push_null(&sql);
 
         Str sql_str = sb_to_str(&sql);
-        if (sqlite3_exec(db, sql_str.data, write_output, &sql, NULL) != SQLITE_OK) goto end;
-        net_balance = sb_to_str(&sql);
+        sqlite3_stmt *stmt;
+        if (sqlite3_prepare_v2(db, sql_str.data, sql_str.length, &stmt, NULL)) goto end;
+
+        int count = 0;
+        strlist_foreach(tag, node) {
+            Str tag = node->string;
+            if (sqlite3_bind_text(stmt, ++count, tag.data, tag.length, SQLITE_STATIC)) goto end;
+        }
+        assert(count == params);
+
+        int ret = sqlite3_step(stmt);
+        while (ret == SQLITE_ROW) {
+            net_balance = sqlite3_column_int(stmt, 0) / 100.0;
+            ret = sqlite3_step(stmt);
+        }
+        sqlite3_finalize(stmt);
+        if (ret != SQLITE_DONE) goto end;
     }
 
     if (!*net) {
         sb_push(&sql, S("select * from expenses"));
-        if (!*all) sql_push_datetime_range(&sql, range_start, range_end);
+        int params = sql_push_filters(&sql, *all, *tag, range_start, range_end);
         sb_pushf(&sql, " order by %.*s", SArg(*sort));
-
         if (*desc) sb_push(&sql, S(" desc"));
 
         sb_push(&sql, S(";"));
@@ -861,10 +886,26 @@ bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite
 
         Str sql_str = sb_to_str(&sql);
         log_debug("Running: '%.*s'", SArg(sql_str));
-        if (sqlite3_exec(db, sql_str.data, list_expense, utc, NULL) != SQLITE_OK) goto end;
+        sqlite3_stmt *stmt;
+        if (sqlite3_prepare_v2(db, sql_str.data, sql_str.length, &stmt, NULL)) goto end;
+
+        int count = 0;
+        strlist_foreach(tag, node) {
+            Str tag_str = node->string;
+            if (sqlite3_bind_text(stmt, ++count, tag_str.data, tag_str.length, SQLITE_STATIC)) goto end;
+        }
+        assert(count == params);
+
+        int ret = sqlite3_step(stmt);
+        while (ret == SQLITE_ROW) {
+            print_expenses(stmt, *utc);
+            ret = sqlite3_step(stmt);
+        }
+        sqlite3_finalize(stmt);
+        if (ret != SQLITE_DONE) goto end;
     }
 
-    if (net_balance.length != 0) printf("NET BALANCE: %.*s", SArg(net_balance));
+    if (net_balance != 0) printf("NET BALANCE: %f", net_balance);
 
     result = true;
 end:
@@ -901,7 +942,7 @@ bool command_edit(Command *self, Str program_name, int argc, char **argv, sqlite
                 SArg(cli_var_name(id)), SArg(cli_var_name(delete)));
         return false;
     }
-    
+
     if (cli_var_was_set(info) && cli_var_was_set(clear_info)) {
         log_error("options: '-%.*s' and '-%.*s' are mutually exclusive",
                 SArg(cli_var_name(info)), SArg(cli_var_name(clear_info)));
@@ -987,7 +1028,7 @@ bool command_edit(Command *self, Str program_name, int argc, char **argv, sqlite
         }
 
         if (date->length != 0) {
-            *date = date_to_iso(tmp.arena, *date);
+            *date = date_parse_to_iso(tmp.arena, *date);
             if (date->length == 0) {
                 log_error("invalid datetime format, must be in 'yyyy-mm-dd[_HH:MM:SS]'");
                 goto end;
@@ -1103,7 +1144,7 @@ bool command_import(Command *self, Str program_name, int argc, char **argv, sqli
         Str date_field = str_zero();
         if (fields.length != 0)     date_field = strlist_pop(&fields);
         if (date_field.length == 0) {
-            date_field = date_to_iso(tmp.arena, S("now"));
+            date_field = date_parse_to_iso(tmp.arena, S("now"));
             assertf(date_field.length != 0, "cant be empty since a 'now' is a valid input");
         } else {
             if (!date_validate(date_field)) {
@@ -1184,12 +1225,15 @@ bool command_export(Command *self, Str program_name, int argc, char **argv, sqli
 
 
 bool command_stat(Command *self, Str program_name, int argc, char **argv, sqlite3 *db) {
+    // TODO: expenses/day: `select substr(datetime, 1, 10) as day, sum(price) as total from expenses group by substr(datetime, 1, 10)`
+    // TODO: expenses/tag: `select tag, sum(price) as total from expenses group by tag`
+
     unused(self);
     unused(program_name);
     unused(argc);
     unused(argv);
     unused(db);
-    todof("sort expenditure by tag");
+    todo();
     return false;
 }
 
