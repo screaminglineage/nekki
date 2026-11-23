@@ -755,7 +755,7 @@ int sql_push_filters(StrBuilder *sql, bool all, StrList tags, DateTime start, Da
         }
     }
 
-    return tags.length;
+    return (int)tags.length;
 }
 
 
@@ -768,6 +768,8 @@ bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite
     Cli cli = {0};
     bool *net  = cli_add_bool(S("net"), S("show net total only"),  .aliases = str_span(S("n")), .cli = &cli);
     Str *month = cli_add_str(S("month"), S("list expenses for month (in yyyy-mm)"), .aliases = str_span(S("m")), .cli = &cli);
+
+    // TODO: add an option to sort by id (insertion order)
     Str *sort  = cli_add_str(S("sort"), S("sort by: (price/tag/info/date[time])"),
                              .value=S("datetime"), .aliases = str_span(S("s")), .cli = &cli);
     bool *desc  = cli_add_bool(S("desc"), S("sort in descending order"), .cli = &cli);
@@ -853,7 +855,6 @@ bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite
         sb_push(&sql, S("select sum(price) from expenses"));
         int params = sql_push_filters(&sql, *all, *tag, range_start, range_end);
         sb_push(&sql, ";");
-        sb_push_null(&sql);
 
         Str sql_str = sb_to_str(&sql);
         sqlite3_stmt *stmt;
@@ -861,8 +862,8 @@ bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite
 
         int count = 0;
         strlist_foreach(tag, node) {
-            Str tag = node->string;
-            if (sqlite3_bind_text(stmt, ++count, tag.data, tag.length, SQLITE_STATIC)) goto end;
+            Str tag_str= node->string;
+            if (sqlite3_bind_text(stmt, ++count, tag_str.data, tag_str.length, SQLITE_STATIC)) goto end;
         }
         assert(count == params);
 
@@ -882,7 +883,6 @@ bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite
         if (*desc) sb_push(&sql, S(" desc"));
 
         sb_push(&sql, S(";"));
-        sb_push_null(&sql);
 
         Str sql_str = sb_to_str(&sql);
         log_debug("Running: '%.*s'", SArg(sql_str));
@@ -905,7 +905,7 @@ bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite
         if (ret != SQLITE_DONE) goto end;
     }
 
-    if (net_balance != 0) printf("NET BALANCE: %f", net_balance);
+    if (net_balance != 0) printf("NET BALANCE: %.2f", net_balance);
 
     result = true;
 end:
@@ -1075,13 +1075,61 @@ end:
 
 
 bool command_sql(Command *self, Str program_name, int argc, char **argv, sqlite3 *db) {
+    unused(program_name);
     Cli cli = {0};
     if (!cli_parse_args(argc, argv, .help = self->help, .ignore_first=true, .cli = &cli)) return false;
 
-    todo();
-    unused(program_name);
-    unused(db);
-    return false;
+    if (cli.pos_args.length != 1) {
+        log_error("SQL query was expected");
+        return false;
+    }
+
+    Str sql = cli.pos_args.head->string;
+    sqlite3_stmt *stmt;
+    if (sqlite3_prepare_v2(db, sql.data, sql.length, &stmt, NULL)) {
+        const char *error = sqlite3_errmsg(db);
+        log_error("invalid query: %s", error);
+        return false;
+    }
+
+    int ret;
+    for (ret = sqlite3_step(stmt); ret == SQLITE_ROW; ret = sqlite3_step(stmt)) {
+        int cols = sqlite3_data_count(stmt);
+        for (int col = 0; col < cols; col++) {
+            switch (sqlite3_column_type(stmt, col)) {
+                case SQLITE_INTEGER: {
+                    printf("%d", sqlite3_column_int(stmt, col));
+                } break;
+
+                case SQLITE_FLOAT: {
+                    printf("%f", sqlite3_column_double(stmt, col));
+                } break;
+
+                case SQLITE3_TEXT: {
+                    printf("%s", sqlite3_column_text(stmt, col));
+                } break;
+
+                case SQLITE_BLOB: {
+                    printf("[BLOB]");
+                } break;
+
+                case SQLITE_NULL: {
+                    printf("[NULL]");
+                } break;
+
+                default: migi_unreachable();
+            }
+            printf("\t");
+        }
+        printf("\n");
+    }
+
+    if (ret == SQLITE_DONE) {
+        log_info("Query Executed Successfully");
+    }
+    sqlite3_finalize(stmt);
+
+    return ret != SQLITE_DONE;
 }
 
 
