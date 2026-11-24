@@ -22,6 +22,14 @@
 #define MIGI_INCLUDE_FILESYSTEM
 #include "migi.h"
 
+// TODO: put this in migi/cli_parse.h
+static bool clic_help_was_set(Cli *cli) {
+    CliArg *arg = cli_arg_by_name(cli, S("help"));
+    return arg && arg->was_set;
+}
+
+#define cli_help_was_set() clic_help_was_set(&global_cli)
+
 int64_t i64_from_str(Str string) {
     char *endptr;
     // TODO: this is incorrect since strtoll expects a null terminated string
@@ -617,7 +625,7 @@ bool command_add(Command *self, Str program_name, int argc, char **argv, sqlite3
                               .aliases=str_span(S("t")),  .cli=&cli);
     bool *defer = cli_add_bool(S("defer"), S("defer payment until next month"), .aliases=str_span(S("df")), .cli=&cli);
 
-    if (!cli_parse_args(argc, argv, .help = self->help, .ignore_first=true, .cli = &cli)) return false;
+    if (!cli_parse_args(argc, argv, .help = self->help, .executable=program_name, .ignore_first=true, .cli = &cli)) return false;
 
     if (cli.pos_args.length < 2) {
         log_error("atleast 2 arguments needed for command: '%.*s'", SArg(self->name));
@@ -664,8 +672,9 @@ bool command_add(Command *self, Str program_name, int argc, char **argv, sqlite3
                 log_error("invalid date format: '%.*s', must be in yyyy-mm-dd", SArg(*date));
                 goto end;
             }
-
+            mem_clear_array(datetime_.time, 3);
         }
+
         if (time->length != 0) {
             if (!time_from_str(*time, &datetime_)) {
                 log_error("invalid time format: '%.*s', must be in hh[:mm[:ss]][am/pm]", SArg(*time));
@@ -758,7 +767,6 @@ int sql_push_filters(StrBuilder *sql, bool all, StrList tags, DateTime start, Da
     return (int)tags.length;
 }
 
-
 bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite3 *db) {
     unused(program_name);
 
@@ -769,8 +777,10 @@ bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite
     bool *net  = cli_add_bool(S("net"), S("show net total only"),  .aliases = str_span(S("n")), .cli = &cli);
     Str *month = cli_add_str(S("month"), S("list expenses for month (in yyyy-mm)"), .aliases = str_span(S("m")), .cli = &cli);
 
-    // TODO: add an option to sort by id (insertion order)
-    Str *sort  = cli_add_str(S("sort"), S("sort by: (price/tag/info/date[time])"),
+    StrSpan sort_fields = str_span(S("insert"), S("insertion"), S("price"), S("tag"), S("info"), S("date"), S("datetime"));
+    Str sort_fields_help = S("insert[ion]/price/tag/info/date[time]");
+
+    Str *sort  = cli_add_str(S("sort"), strf(tmp.arena, "sort by: %.*s", SArg(sort_fields_help)),
                              .value=S("datetime"), .aliases = str_span(S("s")), .cli = &cli);
     bool *desc  = cli_add_bool(S("desc"), S("sort in descending order"), .cli = &cli);
     bool *all   = cli_add_bool(S("all"), S("list out all entries"), .aliases = str_span(S("a")), .cli = &cli);
@@ -782,12 +792,16 @@ bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite
     if (!cli_parse_args(argc, argv, .help = self->help, .executable=program_name, .ignore_first=true, .cli = &cli)) goto end;
 
     if (sort->length != 0) {
-        if (!str_eq_any_span(*sort, str_span(S("price"), S("tag"), S("info"), S("date"), S("datetime")))) {
-            log_error("invalid field to sort by, supported fields: price/tag/info/date[time]");
+        if (!str_eq_any_span(*sort, sort_fields)) {
+            log_error("invalid field to sort by, supported fields: %.*s", SArg(sort_fields_help));
             goto end;
         }
+
+        // Converting user facing names to DB fields
         if (str_eq(*sort, S("date"))) {
             *sort = S("datetime");
+        } else if (str_eq(*sort, S("insert")) || str_eq(*sort, S("insertion")))  {
+            *sort = S("id");
         }
     }
 
@@ -808,6 +822,11 @@ bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite
 
     if (month->length != 0 && *today) {
         log_error("options '-%.*s' and '-%.*s' are mutually exclusive", SArg(cli_var_name(month)), SArg(cli_var_name(today)));
+        goto end;
+    }
+
+    if (clic_help_was_set(&cli)) {
+        result = true;
         goto end;
     }
 
@@ -929,7 +948,7 @@ bool command_edit(Command *self, Str program_name, int argc, char **argv, sqlite
 
     bool *clear_info = cli_add_bool(S("clear-info"),  S("clear info field"),  .aliases = str_span(S("ci")), .cli = &cli);
 
-    if (!cli_parse_args(argc, argv, .help = self->help, .ignore_first=true, .cli = &cli)) return false;
+    if (!cli_parse_args(argc, argv, .help = self->help, .executable=program_name, .ignore_first=true, .cli = &cli)) return false;
 
     if (cli_var_was_set(id) && cli_var_was_set(delete)) {
         log_error("options: '-%.*s' and '-%.*s' are mutually exclusive",
@@ -1077,7 +1096,7 @@ end:
 bool command_sql(Command *self, Str program_name, int argc, char **argv, sqlite3 *db) {
     unused(program_name);
     Cli cli = {0};
-    if (!cli_parse_args(argc, argv, .help = self->help, .ignore_first=true, .cli = &cli)) return false;
+    if (!cli_parse_args(argc, argv, .help = self->help, .executable=program_name, .ignore_first=true, .cli = &cli)) return false;
 
     if (cli.pos_args.length != 1) {
         log_error("SQL query was expected");
@@ -1137,7 +1156,7 @@ bool command_import(Command *self, Str program_name, int argc, char **argv, sqli
     bool result = false;
 
     Cli cli = {0};
-    if (!cli_parse_args(argc, argv, .help = self->help, .ignore_first=true, .cli = &cli)) return false;
+    if (!cli_parse_args(argc, argv, .help = self->help, .executable=program_name, .ignore_first=true, .cli = &cli)) return false;
 
     if (cli.pos_args.length == 0) {
         log_error("at least 1 positional argument is required for command: '%.*s'", SArg(self->name));
@@ -1246,7 +1265,7 @@ bool command_export(Command *self, Str program_name, int argc, char **argv, sqli
 
     Cli cli = {0};
     Str *output = cli_add_str(S("output"), S("output file"), .value=S("out.csv"), .aliases = str_span(S("o")), .cli = &cli);
-    if (!cli_parse_args(argc, argv, .help = self->help, .ignore_first=true, .cli = &cli)) return false;
+    if (!cli_parse_args(argc, argv, .help = self->help, .executable=program_name, .ignore_first=true, .cli = &cli)) return false;
 
     Temp tmp = arena_temp();
 
@@ -1371,7 +1390,8 @@ int main(int argc, char **argv) {
     array_foreach(commands, cmd) {
         if (str_eq(command, cmd->name) || str_eq_any_span(command, cmd->aliases)) {
             found = true;
-            result = !cmd->func(cmd, program_name, argc, argv, db);
+            Str name = strf(tmp.arena, "%.*s %.*s", SArg(program_name), SArg(cmd->name));
+            result = !cmd->func(cmd, name, argc, argv, db);
             break;
         }
     }
