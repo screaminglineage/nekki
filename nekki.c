@@ -5,9 +5,6 @@
 // TODO: init an arena and pass it into each function
 // TODO: rename `price` to `amount` instead
 // TODO: add separate -date and -time options for 'edit' subcommand like 'list' subcommand
-// TODO: implement db_entry_exists
-// TODO: implement db_get_value, which can be used in db_entry_exists and also to implement
-// separate -date and -time options for the 'edit' subcommand
 
 
 #include <stdbool.h>
@@ -37,91 +34,6 @@ int64_t i64_from_str(Str string) {
     if (endptr != string.data + string.length) return 0;
     return i64;
 }
-
-
-typedef struct Command Command;
-
-typedef bool (*CommandFunc)(Command *self, Str program_name, int argc, char **argv, sqlite3 *db);
-
-struct Command {
-    Str name;
-    Str help;
-    StrSpan aliases;
-    // Str signature;
-    CommandFunc func;
-};
-
-
-bool db_init(Str db_name, sqlite3 **db) {
-    bool result = false;
-    Temp t = arena_temp();
-
-    int err;
-    err = sqlite3_open(str_to_cstr(t.arena, db_name), db);
-    if (err) {
-        migi_log(Log_Error, "Failed to open database: '%.*s'", SArg(db_name));
-        goto end;
-    }
-
-    const char *expenses_table =
-        "create table if not exists expenses("
-            "id integer primary key not null,"
-            "price integer not null,"
-            "tag varchar not null,"
-            "info varchar,"
-            "datetime datetime default current_timestamp);";
-
-    char *error_msg;
-
-    err = sqlite3_exec(*db, expenses_table, NULL, NULL, &error_msg);
-    if (err) {
-        migi_log(Log_Error, "Failed to create table 'expenses': '%s'", error_msg);
-        goto end;
-    }
-
-    result = true;
-end:
-    arena_temp_release(t);
-    return result;
-}
-
-
-// TODO: modify the function in the following way to make it more flexible
-// db_prepare_and_run(db, sql, sql_span(sql_int(1), sql_str("sadjhsa"), ...)
-bool db_prepare_and_run(sqlite3 *db, Str sql, StrSpan to_bind) {
-    int err;
-    sqlite3_stmt *stmt;
-    const char *tail_ptr;
-    err = sqlite3_prepare_v2(db, sql.data, sql.length, &stmt, &tail_ptr);
-    if (err) {
-        const char *error_msg = sqlite3_errmsg(db);
-        migi_log(Log_Error, "Failed to prepare query: '%.*s': %s", SArg(sql), error_msg);
-        return false;
-    }
-
-    for (int i = 0; i < to_bind.length; i++) {
-        err = sqlite3_bind_text(stmt, i + 1, to_bind.data[i].data, to_bind.data[i].length, SQLITE_STATIC);
-        if (err) {
-            migi_log(Log_Error, "Failed to bind parameter, %d, to statement", i + 1);
-            return false;
-        }
-    }
-
-    do {
-        err = sqlite3_step(stmt);
-    } while (err == SQLITE_ROW);
-
-    sqlite3_finalize(stmt);
-
-    if (err != SQLITE_DONE) {
-        migi_log(Log_Error, "Failed to run query: '%.*s'", SArg(sql));
-        return false;
-    }
-    return true;
-}
-
-
-
 
 #define span_push(span, item) \
     (span)->data[(span)->length++] = (item)
@@ -574,6 +486,157 @@ Str date_parse_to_iso(Arena *arena, Str date) {
 }
 
 
+
+typedef struct Command Command;
+
+typedef bool (*CommandFunc)(Command *self, Str program_name, int argc, char **argv, sqlite3 *db);
+
+struct Command {
+    Str name;
+    Str help;
+    StrSpan aliases;
+    // Str signature;
+    CommandFunc func;
+};
+
+
+bool db_init(Str db_name, sqlite3 **db) {
+    bool result = false;
+    Temp t = arena_temp();
+
+    int err;
+    err = sqlite3_open(str_to_cstr(t.arena, db_name), db);
+    if (err) {
+        migi_log(Log_Error, "Failed to open database: '%.*s'", SArg(db_name));
+        goto end;
+    }
+
+    const char *expenses_table =
+        "create table if not exists expenses("
+            "id integer primary key not null,"
+            "price integer not null,"
+            "tag varchar not null,"
+            "info varchar,"
+            "datetime datetime default current_timestamp);";
+
+    char *error_msg;
+
+    err = sqlite3_exec(*db, expenses_table, NULL, NULL, &error_msg);
+    if (err) {
+        migi_log(Log_Error, "Failed to create table 'expenses': '%s'", error_msg);
+        goto end;
+    }
+
+    result = true;
+end:
+    arena_temp_release(t);
+    return result;
+}
+
+
+// TODO: modify the function in the following way to make it more flexible
+// db_prepare_and_run(db, sql, sql_span(sql_int(1), sql_str("sadjhsa"), ...)
+bool db_prepare_and_run(sqlite3 *db, Str sql, StrSpan to_bind) {
+    int err;
+    sqlite3_stmt *stmt;
+    const char *tail_ptr;
+    err = sqlite3_prepare_v2(db, sql.data, sql.length, &stmt, &tail_ptr);
+    if (err) {
+        const char *error_msg = sqlite3_errmsg(db);
+        migi_log(Log_Error, "Failed to prepare query: '%.*s': %s", SArg(sql), error_msg);
+        return false;
+    }
+
+    for (int i = 0; i < to_bind.length; i++) {
+        err = sqlite3_bind_text(stmt, i + 1, to_bind.data[i].data, to_bind.data[i].length, SQLITE_STATIC);
+        if (err) {
+            migi_log(Log_Error, "Failed to bind parameter, %d, to statement", i + 1);
+            return false;
+        }
+    }
+
+    do {
+        err = sqlite3_step(stmt);
+    } while (err == SQLITE_ROW);
+
+    sqlite3_finalize(stmt);
+
+    if (err != SQLITE_DONE) {
+        migi_log(Log_Error, "Failed to run query: '%.*s'", SArg(sql));
+        return false;
+    }
+    return true;
+}
+
+
+
+// TODO: make the field names into an enum and compile time strings to
+// not have to dynamically build the sql query in this function
+// That might also be used to automatically link this function up with the
+// table schema described in db_init
+bool db_field_by_id(sqlite3 *db, int64_t id, Str field, void *value) {
+    bool found = false;
+    Temp tmp = arena_temp();
+
+    assert(str_eq_any_span(field, str_span(S("id"), S("price"), S("tag"), S("info"), S("datetime"))));
+    Str sql = strf(tmp.arena, "select %.*s from expenses where id = ?;", SArg(field));
+
+    sqlite3_stmt *stmt;
+    if (sqlite3_prepare_v2(db, sql.data, sql.length, &stmt, NULL)) goto end;
+    if (sqlite3_bind_int(stmt, 1, id)) goto end;
+
+    if (sqlite3_step(stmt) != SQLITE_ROW) goto end;
+
+    // no need to extract the value if the pointer was NULL
+    if (!value) {
+        found = true;
+        goto end;
+    }
+
+    if (str_eq(field, S("id"))) {
+        *(int64_t *)(value) = sqlite3_column_int(stmt, 0);
+    } else if (str_eq(field, S("price"))) {
+        *(int64_t *)(value) = sqlite3_column_int(stmt, 0);
+
+    } else if (str_eq(field, S("tag"))) {
+        // TODO: is it safe to cast the return value (unsigned char *) to char *?
+        const char *cstr = (const char *)sqlite3_column_text(stmt, 0);
+        *(Str *)(value) = str_from_cstr(cstr);
+
+    } else if (str_eq(field, S("info"))) {
+        // TODO: is it safe to cast the return value (unsigned char *) to char *?
+        const char *cstr = (const char *)sqlite3_column_text(stmt, 0);
+        *(Str *)(value) = str_from_cstr(cstr);
+
+
+    } else if (str_eq(field, S("datetime"))) {
+        DateTime *datetime = value;
+
+        const char *cstr = (const char *)sqlite3_column_text(stmt, 0);
+        Str str = str_from_cstr(cstr);
+
+        StrCut cut = str_cut(str, S(" "));
+        if (!cut.found) goto end;
+
+        if (!date_from_str(cut.head, datetime)) goto end;
+        if (!time_from_str(cut.tail, datetime)) goto end;
+
+    } else {
+        migi_unreachable();
+    }
+
+    found = true;
+end:
+    arena_temp_release(tmp);
+    return found;
+}
+
+
+bool db_entry_exists(sqlite3 *db, int64_t id) {
+    return db_field_by_id(db, id, S("id"), NULL);
+}
+
+
 // NOTE: parses [+-]?[0-9]+.?[0-9]* into a price in the lowest currency denomination
 // defaults to an expense (negative) if no sign is provided
 // Eg.  123    => -12300
@@ -968,10 +1031,6 @@ bool command_edit(Command *self, Str program_name, int argc, char **argv, sqlite
         return false;
     }
 
-    // TODO: check that ID is valid (sqlite never uses 0 as an automatic primary key,
-    // so there is no ambiguity if id is 0 initialized)
-    // if (!db_entry_exists(db, *id)) return false;
-
     Temp tmp = arena_temp();
     sqlite3_stmt *stmt = NULL;
 
@@ -982,7 +1041,10 @@ bool command_edit(Command *self, Str program_name, int argc, char **argv, sqlite
         int count = 0;
         strlist_foreach(delete, del_id_node) {
             int64_t del_id = i64_from_str(del_id_node->string);
-            // TODO: CHECK if (!db_entry_exists(db, del_id)) return false;
+            if (!db_entry_exists(db, del_id)) {
+                log_error("invalid id passed to option '-%.*s': '%lld'", SArg(cli_var_name(delete)), del_id);
+                return false;
+            }
 
             if (count > 0) sb_push(&sql, ",");
             sb_push(&sql, del_id);
@@ -994,7 +1056,12 @@ bool command_edit(Command *self, Str program_name, int argc, char **argv, sqlite
         log_debug("Running: %s", sql.data);
         if (sqlite3_exec(db, sql.data, NULL, NULL, NULL) != SQLITE_OK) goto end;
 
-    } else if (*id != 0) {
+    } else {
+        if (!db_entry_exists(db, *id)) {
+            log_error("invalid id passed to option '-%.*s': '%lld'", SArg(cli_var_name(id)), *id);
+            return false;
+        }
+
         int count = 1;
         StrBuilder sql = {0};
 
