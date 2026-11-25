@@ -5,6 +5,7 @@
 // TODO: init an arena and pass it into each function
 // TODO: rename `price` to `amount` instead
 // TODO: add separate -date and -time options for 'edit' subcommand like 'list' subcommand
+// TODO: clean up the display of tabled data
 
 
 #include <stdbool.h>
@@ -500,29 +501,50 @@ struct Command {
 };
 
 
+typedef enum {
+    DBField_Id,
+    DBField_Price,
+    DBField_Tag,
+    DBField_Info,
+    DBField_Datetime,
+
+    DBField_Count
+} DBField;
+
+const char *db_field_names[] = {
+    [DBField_Id]       = "id",
+    [DBField_Price]    = "price",
+    [DBField_Tag]      = "tag",
+    [DBField_Info]     = "info",
+    [DBField_Datetime] = "datetime",
+};
+
+static_assert(array_len(db_field_names) == DBField_Count, "the number of database fields have changed");
+
 bool db_init(Str db_name, sqlite3 **db) {
     bool result = false;
     Temp t = arena_temp();
 
-    int err;
-    err = sqlite3_open(str_to_cstr(t.arena, db_name), db);
-    if (err) {
+    if (sqlite3_open(str_to_cstr(t.arena, db_name), db)) {
         migi_log(Log_Error, "Failed to open database: '%.*s'", SArg(db_name));
         goto end;
     }
 
-    const char *expenses_table =
-        "create table if not exists expenses("
-            "id integer primary key not null,"
-            "price integer not null,"
-            "tag varchar not null,"
-            "info varchar,"
-            "datetime datetime default current_timestamp);";
+    static_assert(array_len(db_field_names) == DBField_Count, "the number of database fields have changed");
+    Str expenses_table = strf(t.arena,
+        "create table if not exists expenses( \
+        %s integer primary key not null,      \
+        %s integer not null,                  \
+        %s varchar not null,                  \
+        %s varchar,                           \
+        %s datetime default current_timestamp);",
+        db_field_names[DBField_Id], db_field_names[DBField_Price],
+        db_field_names[DBField_Tag], db_field_names[DBField_Info],
+        db_field_names[DBField_Datetime]);
 
     char *error_msg;
 
-    err = sqlite3_exec(*db, expenses_table, NULL, NULL, &error_msg);
-    if (err) {
+    if (sqlite3_exec(*db, str_to_cstr(t.arena, expenses_table), NULL, NULL, &error_msg)) {
         migi_log(Log_Error, "Failed to create table 'expenses': '%s'", error_msg);
         goto end;
     }
@@ -569,17 +591,11 @@ bool db_prepare_and_run(sqlite3 *db, Str sql, StrSpan to_bind) {
 }
 
 
-
-// TODO: make the field names into an enum and compile time strings to
-// not have to dynamically build the sql query in this function
-// That might also be used to automatically link this function up with the
-// table schema described in db_init
-bool db_field_by_id(sqlite3 *db, int64_t id, Str field, void *value) {
+bool db_field_by_id(sqlite3 *db, int64_t id, DBField field, void *value) {
     bool found = false;
     Temp tmp = arena_temp();
 
-    assert(str_eq_any_span(field, str_span(S("id"), S("price"), S("tag"), S("info"), S("datetime"))));
-    Str sql = strf(tmp.arena, "select %.*s from expenses where id = ?;", SArg(field));
+    Str sql = strf(tmp.arena, "select %s from expenses where id = ?;", db_field_names[field]);
 
     sqlite3_stmt *stmt;
     if (sqlite3_prepare_v2(db, sql.data, sql.length, &stmt, NULL)) goto end;
@@ -593,36 +609,43 @@ bool db_field_by_id(sqlite3 *db, int64_t id, Str field, void *value) {
         goto end;
     }
 
-    if (str_eq(field, S("id"))) {
-        *(int64_t *)(value) = sqlite3_column_int(stmt, 0);
-    } else if (str_eq(field, S("price"))) {
-        *(int64_t *)(value) = sqlite3_column_int(stmt, 0);
+    switch (field) {
+        case DBField_Id: {
+            *(int64_t *)(value) = sqlite3_column_int(stmt, 0);
+        } break;
 
-    } else if (str_eq(field, S("tag"))) {
-        // TODO: is it safe to cast the return value (unsigned char *) to char *?
-        const char *cstr = (const char *)sqlite3_column_text(stmt, 0);
-        *(Str *)(value) = str_from_cstr(cstr);
+        case DBField_Price: {
+            *(int64_t *)(value) = sqlite3_column_int(stmt, 0);
+        } break;
 
-    } else if (str_eq(field, S("info"))) {
-        // TODO: is it safe to cast the return value (unsigned char *) to char *?
-        const char *cstr = (const char *)sqlite3_column_text(stmt, 0);
-        *(Str *)(value) = str_from_cstr(cstr);
+        case DBField_Tag: {
+            // TODO: is it safe to cast the return value (unsigned char *) to char *?
+            const char *cstr = (const char *)sqlite3_column_text(stmt, 0);
+            *(Str *)(value) = str_from_cstr(cstr);
+        } break;
 
+        case DBField_Info: {
+            // TODO: is it safe to cast the return value (unsigned char *) to char *?
+            const char *cstr = (const char *)sqlite3_column_text(stmt, 0);
+            *(Str *)(value) = str_from_cstr(cstr);
+        } break;
 
-    } else if (str_eq(field, S("datetime"))) {
-        DateTime *datetime = value;
+        case DBField_Datetime: {
+            DateTime *datetime = value;
 
-        const char *cstr = (const char *)sqlite3_column_text(stmt, 0);
-        Str str = str_from_cstr(cstr);
+            const char *cstr = (const char *)sqlite3_column_text(stmt, 0);
+            Str str = str_from_cstr(cstr);
 
-        StrCut cut = str_cut(str, S(" "));
-        if (!cut.found) goto end;
+            StrCut cut = str_cut(str, S(" "));
+            if (!cut.found) goto end;
 
-        if (!date_from_str(cut.head, datetime)) goto end;
-        if (!time_from_str(cut.tail, datetime)) goto end;
+            if (!date_from_str(cut.head, datetime)) goto end;
+            if (!time_from_str(cut.tail, datetime)) goto end;
+        } break;
 
-    } else {
-        migi_unreachable();
+        case DBField_Count:
+            migi_unreachable();
+        break;
     }
 
     found = true;
@@ -633,7 +656,55 @@ end:
 
 
 bool db_entry_exists(sqlite3 *db, int64_t id) {
-    return db_field_by_id(db, id, S("id"), NULL);
+    return db_field_by_id(db, id, DBField_Id, NULL);
+}
+
+
+bool db_run_and_output(sqlite3 *db, Str sql) {
+    log_debug("Running: %.*s", SArg(sql));
+
+    sqlite3_stmt *stmt;
+    if (sqlite3_prepare_v2(db, sql.data, sql.length, &stmt, NULL)) {
+        const char *error = sqlite3_errmsg(db);
+        log_error("Failed to run query: %s", error);
+        return false;
+    }
+
+    int ret;
+    for (ret = sqlite3_step(stmt); ret == SQLITE_ROW; ret = sqlite3_step(stmt)) {
+        int cols = sqlite3_data_count(stmt);
+        for (int col = 0; col < cols; col++) {
+            switch (sqlite3_column_type(stmt, col)) {
+                case SQLITE_INTEGER: {
+                    printf("%d", sqlite3_column_int(stmt, col));
+                } break;
+
+                case SQLITE_FLOAT: {
+                    printf("%.2f", sqlite3_column_double(stmt, col));
+                } break;
+
+                case SQLITE3_TEXT: {
+                    printf("%s", sqlite3_column_text(stmt, col));
+                } break;
+
+                case SQLITE_BLOB: {
+                    printf("[BLOB]");
+                } break;
+
+                case SQLITE_NULL: {
+                    printf("[NULL]");
+                } break;
+
+                default: migi_unreachable();
+            }
+            printf("\t");
+        }
+        printf("\n");
+    }
+
+    sqlite3_finalize(stmt);
+
+    return ret == SQLITE_DONE;
 }
 
 
@@ -1170,52 +1241,9 @@ bool command_sql(Command *self, Str program_name, int argc, char **argv, sqlite3
         return false;
     }
 
-    Str sql = cli.pos_args.head->string;
-    sqlite3_stmt *stmt;
-    if (sqlite3_prepare_v2(db, sql.data, sql.length, &stmt, NULL)) {
-        const char *error = sqlite3_errmsg(db);
-        log_error("invalid query: %s", error);
-        return false;
-    }
-
-    int ret;
-    for (ret = sqlite3_step(stmt); ret == SQLITE_ROW; ret = sqlite3_step(stmt)) {
-        int cols = sqlite3_data_count(stmt);
-        for (int col = 0; col < cols; col++) {
-            switch (sqlite3_column_type(stmt, col)) {
-                case SQLITE_INTEGER: {
-                    printf("%d", sqlite3_column_int(stmt, col));
-                } break;
-
-                case SQLITE_FLOAT: {
-                    printf("%f", sqlite3_column_double(stmt, col));
-                } break;
-
-                case SQLITE3_TEXT: {
-                    printf("%s", sqlite3_column_text(stmt, col));
-                } break;
-
-                case SQLITE_BLOB: {
-                    printf("[BLOB]");
-                } break;
-
-                case SQLITE_NULL: {
-                    printf("[NULL]");
-                } break;
-
-                default: migi_unreachable();
-            }
-            printf("\t");
-        }
-        printf("\n");
-    }
-
-    if (ret == SQLITE_DONE) {
-        log_info("Query Executed Successfully");
-    }
-    sqlite3_finalize(stmt);
-
-    return ret != SQLITE_DONE;
+    bool ret = db_run_and_output(db, cli.pos_args.head->string);
+    if (ret) log_info("Query Executed Successfully");
+    return ret;
 }
 
 
@@ -1359,16 +1387,26 @@ bool command_export(Command *self, Str program_name, int argc, char **argv, sqli
 
 
 bool command_stat(Command *self, Str program_name, int argc, char **argv, sqlite3 *db) {
-    // TODO: expenses/day: `select substr(datetime, 1, 10) as day, sum(price) as total from expenses group by substr(datetime, 1, 10)`
-    // TODO: expenses/tag: `select tag, sum(price) as total from expenses group by tag`
+    bool result = false;
 
-    unused(self);
-    unused(program_name);
-    unused(argc);
-    unused(argv);
-    unused(db);
-    todo();
-    return false;
+    Cli cli = {0};
+    bool *per_day = cli_add_bool(S("per-day"), S("calculate expenses by day"), .aliases = str_span(S("pd")), .cli = &cli);
+    bool *per_tag = cli_add_bool(S("per-tag"), S("calculate expenses by tag"), .aliases = str_span(S("pt")), .cli = &cli);
+    if (!cli_parse_args(argc, argv, .help = self->help, .executable=program_name, .ignore_first=true, .cli = &cli)) return false;
+
+    if (*per_day) {
+        Str sql = S("select substr(datetime, 1, 10) as day, sum(price)/100.0 as total from expenses group by substr(datetime, 1, 10)");
+        result = db_run_and_output(db, sql);
+    } else if (*per_tag) {
+        Str sql = S("select tag, sum(price)/100.0 as total from expenses group by tag");
+        result = db_run_and_output(db, sql);
+    } else {
+        log_error("either of options: '-%.*s' and '-%.*s' is required",
+                SArg(cli_var_name(per_day)), SArg(cli_var_name(per_tag)));
+    }
+
+
+    return result;
 }
 
 
