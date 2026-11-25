@@ -407,6 +407,16 @@ Str datetime_to_iso(Arena *arena, DateTime datetime) {
 }
 
 
+bool datetime_is_valid(DateTime datetime) {
+    return between(datetime.year,  1, 9999)
+        && between(datetime.month, 1, 12)
+        && between(datetime.day,   1, days_of_month(datetime.year, datetime.month))
+        && between(datetime.hour,  0, 23)
+        && between(datetime.min,   0, 59)
+        && between(datetime.sec,   0, 59);
+}
+
+
 // TODO: remove this function
 // NOTE: Takes date in the format `yyyy-mm-dd[_HH[:MM[:SS]]]` and converts to ISO 8601 format
 // Eg. 2022-11-11, 2022-11-11_11, 2022-11-11_11:11, 2022-11-11_11:11:11 are all valid
@@ -806,7 +816,7 @@ bool command_add(Command *self, Str program_name, int argc, char **argv, sqlite3
                 log_error("invalid date format: '%.*s', must be in yyyy-mm-dd", SArg(*date));
                 goto end;
             }
-            mem_clear_array(datetime_.time, 3);
+            mem_clear_array(datetime_.time, array_len(datetime_.time));
         }
 
         if (time->length != 0) {
@@ -910,6 +920,7 @@ bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite
     Cli cli = {0};
     bool *net  = cli_add_bool(S("net"), S("show net total only"),  .aliases = str_span(S("n")), .cli = &cli);
     Str *month = cli_add_str(S("month"), S("list expenses for month (in yyyy-mm)"), .aliases = str_span(S("m")), .cli = &cli);
+    Str *day   = cli_add_str(S("day"), S("list expenses for day (in yyyy-mm-dd)"), .aliases = str_span(S("d")), .cli = &cli);
 
     StrSpan sort_fields = str_span(S("insert"), S("insertion"), S("price"), S("tag"), S("info"), S("date"), S("datetime"));
     Str sort_fields_help = S("insert[ion]/price/tag/info/date[time]");
@@ -939,24 +950,24 @@ bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite
         }
     }
 
-    if (*all && month->length != 0) {
-        log_error("options '-%.*s' and '-%.*s' are mutually exclusive", SArg(cli_var_name(all)), SArg(cli_var_name(month)));
-        goto end;
-    }
+    // -all, -month, -day, -today are mutually exclusive
+    CliArg *mutually_exclusive[] = {
+        cli_arg_from_var(all),
+        cli_arg_from_var(month),
+        cli_arg_from_var(day),
+        cli_arg_from_var(today),
+    };
 
-    if (*all && *today) {
-        log_error("options '-%.*s' and '-%.*s' are mutually exclusive", SArg(cli_var_name(all)), SArg(cli_var_name(today)));
-        goto end;
-    }
-
-    if (*all && tag->length != 0) {
-        log_error("options '-%.*s' and '-%.*s' are mutually exclusive", SArg(cli_var_name(all)), SArg(cli_var_name(tag)));
-        goto end;
-    }
-
-    if (month->length != 0 && *today) {
-        log_error("options '-%.*s' and '-%.*s' are mutually exclusive", SArg(cli_var_name(month)), SArg(cli_var_name(today)));
-        goto end;
+    int set = -1;
+    for (int i = 0; i < array_len(mutually_exclusive); i++) {
+        if (mutually_exclusive[i]->was_set) {
+            if (set != -1) {
+                log_error("options '-%.*s' and '-%.*s' are mutually exclusive",
+                        SArg(mutually_exclusive[set]->name), SArg(mutually_exclusive[i]->name));
+                goto end;
+            }
+            set = i;
+        }
     }
 
     if (clic_help_was_set(&cli)) {
@@ -972,33 +983,48 @@ bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite
 
     DateTime range_end = get_next_day(now);
 
-    if (month->length != 0) {
-        StrCut cut = str_cut(*month, S("-"));
-        if (!cut.found) {
-            log_error("invalid month format: '%.*s', must be in yyyy-mm", SArg(*month));
+    if (month->length != 0 || day->length != 0) {
+        DateTime datetime = {0};
+
+        if (month->length != 0) {
+            StrCut cut = str_cut(*month, S("-"));
+            if (!cut.found) {
+                log_error("Invalid date format: '%.*s', must be in yyyy-mm", SArg(*month));
+                goto end;
+            }
+            datetime.year  = (int16_t)i64_from_str(cut.head);
+            datetime.month = (int16_t)i64_from_str(cut.tail);
+            datetime.day   = 1;
+
+        } else if (day->length != 0) {
+            if (!date_from_str(*day, &datetime)) goto end;
+        }
+
+        if (!datetime_is_valid(datetime)) {
+            if (month->length != 0) {
+                log_error("Invalid date format: '%.*s', must be in yyyy-mm", SArg(*month));
+            } else if (day->length != 0) {
+                log_error("Invalid date format: '%.*s', must be in yyyy-mm-dd", SArg(*day));
+            }
             goto end;
         }
 
-        DateTime month_datetime = {
-            .year  = (int16_t)i64_from_str(cut.head),
-            .month = (int16_t)i64_from_str(cut.tail),
-        };
+        if (month->length != 0) {
+            range_start      = get_prev_month(datetime);
+            range_start.day  = last_working_day_of_month(range_start);
 
-        if (!between(month_datetime.year, 0, 9999) ||
-            !between(month_datetime.month, 1, 12)) {
-            log_error("invalid month format: '%.*s', must be in yyyy-mm", SArg(*month));
-            goto end;
+            range_end = datetime;
+            range_end.day = last_working_day_of_month(datetime);
+        } else if (day->length != 0) {
+            range_start = datetime;
+            range_end   = get_next_day(datetime);
         }
 
-        range_start = get_prev_month(month_datetime);
-        range_start.day  = last_working_day_of_month(range_start);
-
-        range_end = month_datetime;
-        range_end.day = last_working_day_of_month(month_datetime);
     }
 
     if (*today) {
         range_start = now;
+        range_end   = get_next_day(range_start);
     }
 
     StrBuilder sql = {.arena=tmp.arena};
