@@ -4,7 +4,6 @@
 // TODO: add proper help for all the commands
 // TODO: init an arena and pass it into each function
 // TODO: rename `price` to `amount` instead
-// TODO: add separate -date and -time options for 'edit' subcommand like 'list' subcommand
 // TODO: clean up the display of tabled data
 
 
@@ -90,123 +89,6 @@ DateTime datetime_now(DateTimeOpt flags) {
 #endif
 }
 
-
-// NOTE: parses yyyy-mm-dd 
-bool date_from_str(Str date_str, DateTime *datetime) {
-    datetime->day   = 0;
-    datetime->month = 0;
-    datetime->year  = 0;
-
-    int count = 0;
-    strcut_foreach(date_str, S("-"), date_cut) {
-        if (count == 3) return false;
-        datetime->date[count++] = (int16_t)i64_from_str(date_cut.split);
-    }
-    if (count < 3) return false;
-
-    return true;
-}
-
-
-// NOTE: parses hh[:mm[:ss]][am/pm]
-bool time_from_str(Str time_str, DateTime *datetime) {
-    datetime->hour = 0;
-    datetime->min  = 0;
-    datetime->sec  = 0;
-
-    bool am = false;
-    bool pm = false;
-    if (str_ends_with(time_str, S("am")) || str_ends_with(time_str, S("AM"))) {
-        am = true;
-    }
-    if (str_ends_with(time_str, S("pm")) || str_ends_with(time_str, S("PM"))) {
-        pm = true;
-    }
-    if (am || pm) time_str = str_drop(time_str, 2);
-
-
-    int count = 0;
-    strcut_foreach(time_str, S(":"), time_cut) {
-        if (count == 3) return false;
-        datetime->time[count++] = (int16_t)i64_from_str(time_cut.split);
-    }
-
-    if (am && datetime->hour == 12) {
-        datetime->hour = 0;
-    } else if (pm && datetime->hour < 12) {
-        datetime->hour += 12;
-    }
-
-    return true;
-}
-
-
-
-// Validates whether date is in ISO 8601 format
-// 2026-11-14 19:30:25
-// TODO: check whether this function works for edge cases
-bool date_validate(Str date_to_validate) {
-    StrCut datetime = str_cut(date_to_validate, S(" "));
-    if (!datetime.found) return false;
-
-    Str date = datetime.head;
-    Str time = datetime.tail;
-
-    int count = 0;
-    strcut_foreach(date, S("-"), cut) {
-        int64_t num = i64_from_str(cut.split);
-        switch (count) {
-            // year
-            case 0: {
-                if (!between(num, 0, 9999)) return false;
-            } break;
-
-            // month
-            case 1: {
-                if (!between(num, 1, 12)) return false;
-            } break;
-
-            // day
-            case 2: {
-                if (!between(num, 1, 31)) return false;
-            } break;
-
-            default:
-                return false;
-        }
-        count++;
-    }
-
-    count = 0;
-    strcut_foreach(time, S(":"), cut) {
-        int64_t num = i64_from_str(cut.split);
-        switch (count) {
-            // hour
-            case 0: {
-                if (!between(num, 0, 23)) return false;
-            } break;
-
-            // minute
-            case 1: {
-                if (!between(num, 0, 59)) return false;
-            } break;
-
-            // second
-            case 2: {
-                if (!between(num, 0, 59)) return false;
-            } break;
-
-            default:
-                return false;
-        }
-
-        count++;
-    }
-
-    return true;
-}
-
-
 typedef enum {
     WeekDay_Sun   = 0,
     WeekDay_Mon   = 1,
@@ -270,6 +152,138 @@ int16_t days_of_month(int year, Month month) {
     }
 
 }
+
+
+bool date_is_valid(DateTime datetime) {
+    return between(datetime.year,  1, 9999)
+        && between(datetime.month, 1, 12)
+        && between(datetime.day,   1, days_of_month(datetime.year, datetime.month));
+}
+
+
+bool time_is_valid(DateTime datetime) {
+    return between(datetime.hour,  0, 23)
+        && between(datetime.min,   0, 59)
+        && between(datetime.sec,   0, 59);
+}
+
+
+bool datetime_is_valid(DateTime datetime) {
+    return date_is_valid(datetime) && time_is_valid(datetime);
+}
+
+
+// NOTE: parses 'yyyy-mm-dd'
+bool date_from_str(Str date_str, DateTime *datetime) {
+    mem_clear_array(datetime->date, array_len(datetime->date));
+
+    int count = 0;
+    strcut_foreach(date_str, S("-"), date_cut) {
+        if (count == 3) return false;
+        datetime->date[count++] = (int16_t)i64_from_str(date_cut.split);
+    }
+    return (count == 3) && date_is_valid(*datetime);
+}
+
+
+// BUG: 24 hour times with am/pm (Eg. 22:14:18am) doesnt fail
+// BUG: anything like `21:45jsakhdkashdjk` will be parsed as `21:45:00`
+// NOTE: parses 'hh[:mm[:ss]][am/pm]'
+bool time_from_str(Str time_str, DateTime *datetime) {
+    mem_clear_array(datetime->time, array_len(datetime->time));
+
+    bool am = false;
+    bool pm = false;
+    if (str_ends_with(time_str, S("am")) || str_ends_with(time_str, S("AM"))) {
+        am = true;
+    }
+    if (str_ends_with(time_str, S("pm")) || str_ends_with(time_str, S("PM"))) {
+        pm = true;
+    }
+    if (am || pm) time_str = str_drop(time_str, 2);
+
+
+    int count = 0;
+    strcut_foreach(time_str, S(":"), time_cut) {
+        if (count == 3) return false;
+        datetime->time[count++] = (int16_t)i64_from_str(time_cut.split);
+    }
+
+    if (am && datetime->hour == 12) {
+        datetime->hour = 0;
+    } else if (pm && datetime->hour < 12) {
+        datetime->hour += 12;
+    }
+
+    return time_is_valid(*datetime);
+}
+
+
+
+// Validates whether date is in ISO 8601 format
+// 2026-11-14 19:30:25
+// TODO: check whether this function works for edge cases
+bool iso_date_validate(Str date_to_validate) {
+    StrCut datetime = str_cut(date_to_validate, S(" "));
+    if (!datetime.found) return false;
+
+    Str date = datetime.head;
+    Str time = datetime.tail;
+
+    int count = 0;
+    strcut_foreach(date, S("-"), cut) {
+        int64_t num = i64_from_str(cut.split);
+        switch (count) {
+            // year
+            case 0: {
+                if (!between(num, 0, 9999)) return false;
+            } break;
+
+            // month
+            case 1: {
+                if (!between(num, 1, 12)) return false;
+            } break;
+
+            // day
+            case 2: {
+                if (!between(num, 1, 31)) return false;
+            } break;
+
+            default:
+                return false;
+        }
+        count++;
+    }
+
+    count = 0;
+    strcut_foreach(time, S(":"), cut) {
+        int64_t num = i64_from_str(cut.split);
+        switch (count) {
+            // hour
+            case 0: {
+                if (!between(num, 0, 23)) return false;
+            } break;
+
+            // minute
+            case 1: {
+                if (!between(num, 0, 59)) return false;
+            } break;
+
+            // second
+            case 2: {
+                if (!between(num, 0, 59)) return false;
+            } break;
+
+            default:
+                return false;
+        }
+
+        count++;
+    }
+
+    return true;
+}
+
 
 DateTime get_prev_month(DateTime datetime) {
     DateTime result = datetime;
@@ -384,118 +398,51 @@ DateTime datetime_to_local(DateTime utc) {
 }
 
 
-Str datetime_to_iso(Arena *arena, DateTime datetime) {
-#if OS_WINDOWS
-    SYSTEMTIME datetime_local = {
-        .wYear   = (WORD)datetime.year,
-        .wMonth  = (WORD)datetime.month,
-        .wDay    = (WORD)datetime.day,
-        .wHour   = (WORD)datetime.hour,
-        .wMinute = (WORD)datetime.min,
-        .wSecond = (WORD)datetime.sec,
-    };
-    SYSTEMTIME datetime_utc;
-    if (!TzSpecificLocalTimeToSystemTime(NULL, &datetime_local, &datetime_utc)) return str_zero();
+// NOTE: takes a datetime in the local time zone
+Str datetime_to_iso(Arena *arena, DateTime datetime_local) {
+    DateTime datetime_utc = datetime_to_utc(datetime_local);
+    if (datetime_utc.year == 0) return str_zero();
 
     return strf(arena, "%04d-%02d-%02d %02d:%02d:%02d",
-            datetime_utc.wYear, datetime_utc.wMonth, datetime_utc.wDay,
-            datetime_utc.wHour, datetime_utc.wMinute, datetime_utc.wSecond);
-#else
-#error "implement for platform"
-#endif
-
+            datetime_utc.year, datetime_utc.month, datetime_utc.day,
+            datetime_utc.hour, datetime_utc.min, datetime_utc.sec);
 }
 
 
-bool datetime_is_valid(DateTime datetime) {
-    return between(datetime.year,  1, 9999)
-        && between(datetime.month, 1, 12)
-        && between(datetime.day,   1, days_of_month(datetime.year, datetime.month))
-        && between(datetime.hour,  0, 23)
-        && between(datetime.min,   0, 59)
-        && between(datetime.sec,   0, 59);
-}
-
-
-// TODO: remove this function
-// NOTE: Takes date in the format `yyyy-mm-dd[_HH[:MM[:SS]]]` and converts to ISO 8601 format
-// Eg. 2022-11-11, 2022-11-11_11, 2022-11-11_11:11, 2022-11-11_11:11:11 are all valid
-Str date_parse_to_iso(Arena *arena, Str date) {
-    // TODO: document the today/now feature in the help/error messages
-    if (str_eq(date, S("today")) || str_eq(date, S("now"))) {
-#if OS_WINDOWS
-        SYSTEMTIME datetime_local, datetime_utc;
-        GetLocalTime(&datetime_local);
-
+// NOTE: parses date in the format 'yyyy-mm-dd' or 'today' and time in the format 'hh[:mm[:ss]][am/pm]' or 'now'
+// `date` and `time` may be empty strings, in which case, the values from `datetime_default` will be used
+bool parse_to_iso_with_default(Arena *arena, Str date, Str time, DateTime datetime_default, Str *iso_date) {
+    if (date.length != 0) {
         if (str_eq(date, S("today"))) {
-            datetime_local.wHour         = 0;
-            datetime_local.wMinute       = 0;
-            datetime_local.wSecond       = 0;
-            datetime_local.wMilliseconds = 0;
-        }
-
-        if (!TzSpecificLocalTimeToSystemTime(NULL, &datetime_local, &datetime_utc)) return str_zero();
-
-        return strf(arena, "%04d-%02d-%02d %02d:%02d:%02d",
-                datetime_utc.wYear, datetime_utc.wMonth, datetime_utc.wDay,
-                datetime_utc.wHour, datetime_utc.wMinute, datetime_utc.wSecond);
-#else
-#error "implement for platform"
-#endif
-
-    }
-
-    typedef struct {
-        int16_t *data;
-        size_t length;
-    } I16Span;
-
-    StrCut datetime_cut = str_cut(date, S("_"));
-
-    I16Span date_parts = {
-        .data = arena_push(arena, int16_t, 3)
-    };
-    strcut_foreach(datetime_cut.head, S("-"), date_cut) {
-        if (date_parts.length == 3) return str_zero();
-        int16_t num = (int16_t)i64_from_str(date_cut.split);
-        span_push(&date_parts, num);
-    }
-    if (date_parts.length < 3) return str_zero();
-
-    I16Span time_parts = {
-        .data = arena_push(arena, int16_t, 3)
-    };
-    if (datetime_cut.found) {
-        strcut_foreach(datetime_cut.tail, S(":"), time_cut) {
-            if (time_parts.length == 3) return str_zero();
-            int16_t num = (int16_t)i64_from_str(time_cut.split);
-            span_push(&time_parts, num);
+            DateTime now = datetime_now(DateTime_Local);
+            datetime_default.year  = now.year;
+            datetime_default.month = now.month;
+            datetime_default.day   = now.day;
+        } else {
+            if (!date_from_str(date, &datetime_default)) {
+                log_error("invalid date format: '%.*s', must be in 'yyyy-mm-dd' or 'today'", SArg(date));
+                return false;
+            }
         }
     }
 
+    if (time.length != 0) {
+        if (str_eq(time, S("now"))) {
+            DateTime now = datetime_now(DateTime_Local);
+            datetime_default.hour = now.hour;
+            datetime_default.min  = now.min;
+            datetime_default.sec  = now.sec;
+        } else {
+            if (!time_from_str(time, &datetime_default)) {
+                log_error("invalid time format: '%.*s', must be in 'hh[:mm[:ss]][am/pm]' or 'now'", SArg(time));
+                return false;
+            }
+        }
+    }
 
-#if OS_WINDOWS
-    SYSTEMTIME datetime_local = {
-        .wYear  = (WORD)date_parts.data[0],
-        .wMonth = (WORD)date_parts.data[1],
-        .wDay   = (WORD)date_parts.data[2],
-
-        .wHour   = (WORD)time_parts.data[0],
-        .wMinute = (WORD)time_parts.data[1],
-        .wSecond = (WORD)time_parts.data[2],
-    };
-    SYSTEMTIME datetime_utc;
-    if (!TzSpecificLocalTimeToSystemTime(NULL, &datetime_local, &datetime_utc)) return str_zero();
-
-    return strf(arena, "%04d-%02d-%02d %02d:%02d:%02d",
-            datetime_utc.wYear, datetime_utc.wMonth, datetime_utc.wDay,
-            datetime_utc.wHour, datetime_utc.wMinute, datetime_utc.wSecond);
-#else
-#error "implement for platform"
-#endif
-
+    *iso_date = datetime_to_iso(arena, datetime_default);
+    return iso_date->length != 0;
 }
-
 
 
 typedef struct Command Command;
@@ -760,12 +707,9 @@ bool command_add(Command *self, Str program_name, int argc, char **argv, sqlite3
 
     unused(program_name);
     Cli cli = {0};
-    Str *datetime = cli_add_str(S("datetime"), S("add expense date and time (in yyyy-mm-dd[_HH:MM:SS]) [default: now]"), 
-                                .aliases=str_span(S("dt")), .cli=&cli);
-
-    Str *date   = cli_add_str(S("date"), S("add expense date (in yyyy-mm-dd) [default: today]"), 
+    Str *date   = cli_add_str(S("date"), S("add expense date (in 'yyyy-mm-dd' or 'today') [default: today]"), 
                               .aliases=str_span(S("d")),  .cli=&cli);
-    Str *time   = cli_add_str(S("time"), S("add expense time (in hh[:mm[:ss]][am/pm]) [default: now]"), 
+    Str *time   = cli_add_str(S("time"), S("add expense time (in 'hh[:mm[:ss]][am/pm]' or 'now') [default: now]"), 
                               .aliases=str_span(S("t")),  .cli=&cli);
     bool *defer = cli_add_bool(S("defer"), S("defer payment until next month"), .aliases=str_span(S("df")), .cli=&cli);
 
@@ -775,12 +719,6 @@ bool command_add(Command *self, Str program_name, int argc, char **argv, sqlite3
         log_error("atleast 2 arguments needed for command: '%.*s'", SArg(self->name));
         goto end;
     }
-
-    if (datetime->length != 0 && (date->length != 0 || time->length != 0)) {
-        log_error("option '-%.*s' cannot be used when either of '-%.*s' or '-%.*s' is provided",
-                  SArg(cli_var_name(datetime)), SArg(cli_var_name(date)), SArg(cli_var_name(time)));
-        goto end;
-    } 
 
     Str price_str  = strlist_pop(&cli.pos_args);
     int64_t price;
@@ -806,28 +744,8 @@ bool command_add(Command *self, Str program_name, int argc, char **argv, sqlite3
     }
 
     Str date_iso = {0};
-    if (datetime->length != 0) {
-        date_iso = date_parse_to_iso(tmp.arena, *datetime);
-    } else {
-        DateTime datetime_ = datetime_now(DateTime_Local);
-
-        if (date->length != 0) {
-            if (!date_from_str(*date, &datetime_)) {
-                log_error("invalid date format: '%.*s', must be in yyyy-mm-dd", SArg(*date));
-                goto end;
-            }
-            mem_clear_array(datetime_.time, array_len(datetime_.time));
-        }
-
-        if (time->length != 0) {
-            if (!time_from_str(*time, &datetime_)) {
-                log_error("invalid time format: '%.*s', must be in hh[:mm[:ss]][am/pm]", SArg(*time));
-                goto end;
-            }
-        }
-        date_iso = datetime_to_iso(tmp.arena, datetime_);
-    }
-    if (date_iso.length == 0) goto end;
+    DateTime now = datetime_now(DateTime_Local);
+    if (!parse_to_iso_with_default(tmp.arena, *date, *time, now, &date_iso)) goto end;
 
     Str sql = S("insert into expenses(price, tag, info, datetime) values(?, ?, ?, ?);");
     // TODO: fix the TODO above db_prepare_and_run to not have to do this stupid shit
@@ -932,7 +850,7 @@ bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite
     bool *utc   = cli_add_bool(S("utc"), S("display time in UTC"), .cli = &cli);
     bool *today = cli_add_bool(S("today"), S("filter entries from today"), .aliases = str_span(S("td")), .cli = &cli);
 
-    StrList *tag = cli_add_list(S("tag"), S("filter by tags"), .aliases = str_span(S("t")), .cli = &cli);
+    StrList *tag = cli_add_list(S("tag"), S("filter by tags"), .cli = &cli);
 
     if (!cli_parse_args(argc, argv, .help = self->help, .executable=program_name, .ignore_first=true, .cli = &cli)) goto end;
 
@@ -996,30 +914,25 @@ bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite
             datetime.month = (int16_t)i64_from_str(cut.tail);
             datetime.day   = 1;
 
-        } else if (day->length != 0) {
-            if (!date_from_str(*day, &datetime)) goto end;
-        }
-
-        if (!datetime_is_valid(datetime)) {
-            if (month->length != 0) {
+            if (!date_is_valid(datetime)) {
                 log_error("Invalid date format: '%.*s', must be in yyyy-mm", SArg(*month));
-            } else if (day->length != 0) {
-                log_error("Invalid date format: '%.*s', must be in yyyy-mm-dd", SArg(*day));
+                goto end;
             }
-            goto end;
-        }
 
-        if (month->length != 0) {
             range_start      = get_prev_month(datetime);
             range_start.day  = last_working_day_of_month(range_start);
 
-            range_end = datetime;
-            range_end.day = last_working_day_of_month(datetime);
+            range_end        = datetime;
+            range_end.day    = last_working_day_of_month(datetime);
+
         } else if (day->length != 0) {
+            if (!date_from_str(*day, &datetime)) {
+                log_error("Invalid date format: '%.*s', must be in yyyy-mm-dd", SArg(*day));
+                goto end;
+            }
             range_start = datetime;
             range_end   = get_next_day(datetime);
         }
-
     }
 
     if (*today) {
@@ -1100,9 +1013,13 @@ bool command_edit(Command *self, Str program_name, int argc, char **argv, sqlite
     Cli cli = {0};
     int64_t *id     = cli_add_i64(S("id"),    S("id to edit"), .aliases = str_span(S("i")),  .cli = &cli);
     Str *price      = cli_add_str(S("price"), S("set price"),  .aliases = str_span(S("p")),  .cli = &cli);
-    Str *tag        = cli_add_str(S("tag"),   S("set tag"),    .aliases = str_span(S("t")),  .cli = &cli);
+    Str *tag        = cli_add_str(S("tag"),   S("set tag"),    .cli = &cli);
     Str *info       = cli_add_str(S("info"),  S("set info"),   .aliases = str_span(S("in")), .cli = &cli);
-    Str *date       = cli_add_str(S("date"),  S("set date"),   .aliases = str_span(S("d")),  .cli = &cli);
+
+    Str *date       = cli_add_str(S("date"),  S("set date (in 'yyyy-mm-dd' or 'today')"),   .aliases = str_span(S("d")),  .cli = &cli);
+    Str *time       = cli_add_str(S("time"),  S("set time (in 'hh[:mm[:ss]][am/pm]' or 'now')"),   .aliases = str_span(S("t")),  .cli = &cli);
+
+
     StrList *all    = cli_add_list(S("all"),  S("edit all"),   .aliases = str_span(S("a")),  .cli = &cli);
     StrList *delete = cli_add_list(S("delete"), S("delete entries"),  .aliases = str_span(S("del")), .cli = &cli);
 
@@ -1169,12 +1086,13 @@ bool command_edit(Command *self, Str program_name, int argc, char **argv, sqlite
         int tag_index = 0;
         int info_index = 0;
         int date_index = 0;
+        Str datetime_iso = {0};
 
         if (all->length != 0) {
-            if (cli_var_was_set(price) || cli_var_was_set(tag) || cli_var_was_set(info) || cli_var_was_set(date)) {
-                log_error("option: '-%.*s' and either of '-%.*s'/'-%.*s'/'-%.*s'/'-%.*s' are mutually exclusive",
+            if (cli_var_was_set(price) || cli_var_was_set(tag) || cli_var_was_set(info)) {
+                log_error("option: '-%.*s' and either of '-%.*s'/'-%.*s'/'-%.*s' are mutually exclusive",
                         SArg(cli_var_name(all)), SArg(cli_var_name(price)), SArg(cli_var_name(tag)),
-                        SArg(cli_var_name(info)), SArg(cli_var_name(date)));
+                        SArg(cli_var_name(info)));
                 goto end;
             }
 
@@ -1187,7 +1105,6 @@ bool command_edit(Command *self, Str program_name, int argc, char **argv, sqlite
             *price = strlist_pop(all);
             *tag   = strlist_pop(all);
             *info  = strlist_pop(all);
-            *date  = strlist_pop(all);
         }
 
         if (price->length != 0) {
@@ -1210,12 +1127,14 @@ bool command_edit(Command *self, Str program_name, int argc, char **argv, sqlite
             info_index = count++;
         }
 
-        if (date->length != 0) {
-            *date = date_parse_to_iso(tmp.arena, *date);
-            if (date->length == 0) {
-                log_error("invalid datetime format, must be in 'yyyy-mm-dd[_HH:MM:SS]'");
-                goto end;
-            }
+
+        if (date->length != 0 || time->length != 0) {
+            DateTime datetime;
+            assertf(db_field_by_id(db, *id, DBField_Datetime, &datetime), "id has already been validated so this cant fail");
+            datetime = datetime_to_local(datetime);
+
+            if (!parse_to_iso_with_default(tmp.arena, *date, *time, datetime, &datetime_iso)) goto end;
+
             if (count > 1) sb_push(&sql, ",");
             sb_push(&sql, S("datetime = ? "));
             date_index = count++;
@@ -1238,8 +1157,8 @@ bool command_edit(Command *self, Str program_name, int argc, char **argv, sqlite
         if (*clear_info) {
             if (sqlite3_bind_null(stmt, info_index)) goto end;
         }
-        if (date->length != 0) {
-            if (sqlite3_bind_text(stmt, date_index, date->data, date->length, SQLITE_STATIC)) goto end;
+        if (datetime_iso.length != 0) {
+            if (sqlite3_bind_text(stmt, date_index, datetime_iso.data, datetime_iso.length, SQLITE_STATIC)) goto end;
         }
 
         if (sqlite3_bind_int(stmt, count, *id)) goto end;
@@ -1332,10 +1251,9 @@ bool command_import(Command *self, Str program_name, int argc, char **argv, sqli
         Str date_field = str_zero();
         if (fields.length != 0)     date_field = strlist_pop(&fields);
         if (date_field.length == 0) {
-            date_field = date_parse_to_iso(tmp.arena, S("now"));
-            assertf(date_field.length != 0, "cant be empty since a 'now' is a valid input");
+            date_field = datetime_to_iso(tmp.arena, datetime_now(DateTime_Local));
         } else {
-            if (!date_validate(date_field)) {
+            if (!iso_date_validate(date_field)) {
                 log_error("invalid format for datetime in line: %d, '%.*s', must be in 'yyyy-mm-dd hh:mm:ss'",
                           line_count, SArg(date_field));
                 error = true;
