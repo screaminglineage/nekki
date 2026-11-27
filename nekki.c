@@ -5,6 +5,7 @@
 // TODO: init an arena and pass it into each function
 // TODO: rename `price` to `amount` instead
 // TODO: clean up the display of tabled data
+// TODO: add a -search option to 'list' subcommand
 
 
 #include <stdbool.h>
@@ -24,19 +25,42 @@ static bool clic_help_was_set(Cli *cli) {
     CliArg *arg = cli_arg_by_name(cli, S("help"));
     return arg && arg->was_set;
 }
-
 #define cli_help_was_set() clic_help_was_set(&global_cli)
 
-int64_t i64_from_str(Str string) {
-    char *endptr;
-    // TODO: this is incorrect since strtoll expects a null terminated string
-    int64_t i64 = strtoll(string.data, &endptr, 10);
-    if (endptr != string.data + string.length) return 0;
-    return i64;
-}
 
+// TODO: move this to migi
 #define span_push(span, item) \
     (span)->data[(span)->length++] = (item)
+
+
+// TODO: move this to migi
+bool i64_from_str_ex(Str string, int64_t *result) {
+    int64_t num = 0;
+    bool negative = false;
+    if (str_starts_with(string, S("-"))) {
+        negative = true;
+        str_advance(&string, 1);
+    } else if (str_starts_with(string, S("+"))) {
+        str_advance(&string, 1);
+    }
+
+    for (; string.length != 0 && between(string.data[0], '0', '9'); str_advance(&string, 1)) {
+        num = num*10 + string.data[0] - '0';
+    }
+    if (string.length != 0) return false;
+    if (negative) num *= -1;
+
+    *result = num;
+    return true;
+}
+
+
+// Convenience function that returns 0 on parse error
+int64_t i64_from_str(Str string) {
+    int64_t result = 0;
+    i64_from_str_ex(string, &result);
+    return result;
+}
 
 
 // NOTE: the order and size of elements matters in this struct
@@ -206,7 +230,9 @@ bool time_from_str(Str time_str, DateTime *datetime) {
     int count = 0;
     strcut_foreach(time_str, S(":"), time_cut) {
         if (count == 3) return false;
-        datetime->time[count++] = (int16_t)i64_from_str(time_cut.split);
+        int64_t num;
+        if (!i64_from_str_ex(time_cut.split, &num)) return false;
+        datetime->time[count++] = (int16_t)num;
     }
 
     if (am && datetime->hour == 12) {
