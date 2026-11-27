@@ -5,7 +5,7 @@
 // TODO: init an arena and pass it into each function
 // TODO: rename `price` to `amount` instead
 // TODO: clean up the display of tabled data
-// TODO: add a -search option to 'list' subcommand
+// TODO: update migi_amalgam and remove all the things that need to be moved into it
 
 
 #include <stdbool.h>
@@ -18,6 +18,7 @@
 #include "sqlite/sqlite3.h"
 
 #define MIGI_INCLUDE_FILESYSTEM
+#define MIGI_INCLUDE_PROCESS
 #include "migi.h"
 
 // TODO: put this in migi/cli_parse.h
@@ -54,8 +55,7 @@ bool i64_from_str_ex(Str string, int64_t *result) {
     return true;
 }
 
-
-// Convenience function that returns 0 on parse error
+// TODO: move this to migi
 int64_t i64_from_str(Str string) {
     int64_t result = 0;
     i64_from_str_ex(string, &result);
@@ -1380,6 +1380,29 @@ bool command_stat(Command *self, Str program_name, int argc, char **argv, sqlite
 }
 
 
+bool command_version(Command *self, Str program_name, int argc, char **argv, sqlite3 *db) {
+    unused(db);
+
+    Cli cli = {0};
+    bool *long_hash = cli_add_bool(S("long"), S("print long git commit hash instead"), .aliases = str_span(S("l")), .cli = &cli);
+    if (!cli_parse_args(argc, argv, .help = self->help, .executable=program_name, .ignore_first=true, .cli = &cli)) return false;
+
+    Cmd cmd = {0};
+    cmd_push_many(&cmd, S("git"), S("rev-parse"));
+
+    if (!*long_hash) cmd_push(&cmd, S("--short"));
+    cmd_push(&cmd, S("HEAD"));
+
+    CmdResult res = cmd_run(&cmd, .capture_stdout=true, .no_log_cmd=true);
+    if (res.code != 0 || res.error) return false;
+
+    // TODO: capture_stdout in cmd_run doesnt actually do anything right now
+    // so the following will not work for now
+    // printf("%.*s", SArg(res.cmd_stdout.head->string));
+    return true;
+}
+
+
 int main(int argc, char **argv) {
     int result = 1;
 
@@ -1432,6 +1455,12 @@ int main(int argc, char **argv) {
             .help    = S("export data to a csv file with dates in ISO 8601 format"),
             .aliases = str_span(S("exp")),
             .func    = command_export,
+        },
+        {
+            .name    = S("version"),
+            .help    = S("print version number"),
+            .aliases = str_span(S("v")),
+            .func    = command_version,
         },
     };
 
