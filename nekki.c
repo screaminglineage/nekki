@@ -1,7 +1,6 @@
 // TODO: print error messages for all sqlite3 functions on failure
 // TODO: make a function that takes the data and adds them to the expense table and call
 // that from both command_add and command_import (this might require the TODO from db_prepare_and_run)
-// TODO: add proper help for all the commands
 // TODO: init an arena and pass it into each function
 // TODO: rename `price` to `amount` instead
 // TODO: clean up the display of tabled data
@@ -210,8 +209,6 @@ bool date_from_str(Str date_str, DateTime *datetime) {
 }
 
 
-// BUG: 24 hour times with am/pm (Eg. 22:14:18am) doesnt fail
-// BUG: anything like `21:45jsakhdkashdjk` will be parsed as `21:45:00`
 // NOTE: parses 'hh[:mm[:ss]][am/pm]'
 bool time_from_str(Str time_str, DateTime *datetime) {
     mem_clear_array(datetime->time, array_len(datetime->time));
@@ -1403,6 +1400,38 @@ bool command_version(Command *self, Str program_name, int argc, char **argv, sql
 }
 
 
+static void print_subcommand_help(Command *commands, size_t command_length) {
+    size_t longest = 0;
+    for (size_t i = 0; i < command_length; i++) {
+        Command *cmd = &commands[i];
+
+        size_t total = cmd->name.length;
+        span_foreach(&cmd->aliases, alias) {
+            total += S(", ").length + alias->length;
+        }
+        longest = max(longest, total);
+    }
+
+    fprintf(stderr, "Available subcommands are:\n");
+    for (size_t i = 0; i < command_length; i++) {
+        Command *cmd = &commands[i];
+
+        fprintf(stderr, "  %.*s", SArg(cmd->name));
+        size_t total = cmd->name.length;
+
+        StrSpan aliases = cmd->aliases;
+        for (size_t j = 0; j < aliases.length; j++) {
+            fprintf(stderr, ", %.*s", SArg(aliases.data[j]));
+            total += S(", ").length + aliases.data[j].length;
+        }
+
+        int align = (int)(longest - total + 2);
+        fprintf(stderr, ":%*.s%.*s\n", align, " ", SArg(cmd->help));
+    }
+    fprintf(stderr, "Use the '-help' or '-h' flags with any subcommand for more info\n");
+}
+
+
 int main(int argc, char **argv) {
     int result = 1;
 
@@ -1422,20 +1451,20 @@ int main(int argc, char **argv) {
             .func    = command_add,
         },
         {
-            .name    = S("stat"),
+            .name    = S("stats"),
             .help    = S("show stats"),
-            .aliases = str_span(S("s"), S("stats")),
+            .aliases = str_span(S("stat"), S("s")),
             .func    = command_stat,
         },
         {
             .name    = S("list"),
             .help    = S("list expenses"),
-            .aliases = str_span(S("l"), S("ls")),
+            .aliases = str_span(S("ls"), S("l")),
             .func    = command_list,
         },
         {
             .name    = S("edit"),
-            .help    = S("edit expenses (1st arg is the entry id to edit)"),
+            .help    = S("edit expenses"),
             .aliases = str_span(S("e")),
             .func    = command_edit,
         },
@@ -1482,10 +1511,10 @@ int main(int argc, char **argv) {
 
     Str program_name = str_from_cstr(shift_args(argc, argv));
     if (argc == 0) {
-        // TODO: print commands and help here
-        log_error("%.*s: atleast 1 argument required", SArg(program_name));
+        log_error("%.*s: no commands provided", SArg(program_name));
+        print_subcommand_help(commands, array_len(commands));
         goto end;
-    } 
+    }
 
     StrSpan args = {0};
     Str command = str_from_cstr(shift_args(argc, argv));
@@ -1502,9 +1531,11 @@ int main(int argc, char **argv) {
 
     if (!found) {
         log_error("No such command: '%.*s'", SArg(command));
+        print_subcommand_help(commands, array_len(commands));
+        goto end;
     }
-    result = result || !found;
 
+    result = result || !found;
 end:
     sqlite3_close(db);
     arena_temp_release(tmp);
