@@ -4,7 +4,6 @@
 // TODO: init an arena and pass it into each function
 // TODO: rename `price` to `amount` instead
 // TODO: clean up the display of tabled data
-// TODO: update migi_amalgam and remove all the things that need to be moved into it
 
 
 #include <stdbool.h>
@@ -20,46 +19,15 @@
 #define MIGI_INCLUDE_PROCESS
 #include "migi.h"
 
-// TODO: put this in migi/cli_parse.h
-static bool clic_help_was_set(Cli *cli) {
-    CliArg *arg = cli_arg_by_name(cli, S("help"));
-    return arg && arg->was_set;
-}
-#define cli_help_was_set() clic_help_was_set(&global_cli)
+#ifndef NEKKI_GIT_COMMIT_HASH
+    #define NEKKI_GIT_COMMIT_HASH unknown
+#endif
 
 
-// TODO: move this to migi
-#define span_push(span, item) \
-    (span)->data[(span)->length++] = (item)
-
-
-// TODO: move this to migi
-bool i64_from_str_ex(Str string, int64_t *result) {
-    int64_t num = 0;
-    bool negative = false;
-    if (str_starts_with(string, S("-"))) {
-        negative = true;
-        str_advance(&string, 1);
-    } else if (str_starts_with(string, S("+"))) {
-        str_advance(&string, 1);
-    }
-
-    for (; string.length != 0 && between(string.data[0], '0', '9'); str_advance(&string, 1)) {
-        num = num*10 + string.data[0] - '0';
-    }
-    if (string.length != 0) return false;
-    if (negative) num *= -1;
-
-    *result = num;
-    return true;
-}
-
-// TODO: move this to migi
-int64_t i64_from_str(Str string) {
-    int64_t result = 0;
-    i64_from_str_ex(string, &result);
-    return result;
-}
+// TODO: rename these and move to migi
+// Converts a name to a string literal
+#define STR_IMPL(x) #x
+#define STR(x) STR_IMPL(x)
 
 
 // NOTE: the order and size of elements matters in this struct
@@ -1381,21 +1349,16 @@ bool command_version(Command *self, Str program_name, int argc, char **argv, sql
     unused(db);
 
     Cli cli = {0};
-    bool *long_hash = cli_add_bool(S("long"), S("print long git commit hash instead"), .aliases = str_span(S("l")), .cli = &cli);
+    bool *long_hash = cli_add_bool(S("long"), S("output long git commit hash instead"), .aliases = str_span(S("l")), .cli = &cli);
+    bool *only_hash = cli_add_bool(S("hash"), S("output only git commit hash"), .aliases = str_span(S("H")), .cli = &cli);
     if (!cli_parse_args(argc, argv, .help = self->help, .executable=program_name, .ignore_first=true, .cli = &cli)) return false;
 
-    Cmd cmd = {0};
-    cmd_push_many(&cmd, S("git"), S("rev-parse"));
+    Str hash = S(STR(NEKKI_GIT_COMMIT_HASH));
 
-    if (!*long_hash) cmd_push(&cmd, S("--short"));
-    cmd_push(&cmd, S("HEAD"));
+    if (!*long_hash) hash = str_take(hash, 7);
+    if (!*only_hash) fprintf(stdout, "git commit hash: ");
+    fprintf(stdout, "%.*s", SArg(hash));
 
-    CmdResult res = cmd_run(&cmd, .capture_stdout=true, .no_log_cmd=true);
-    if (res.code != 0 || res.error) return false;
-
-    // TODO: capture_stdout in cmd_run doesnt actually do anything right now
-    // so the following will not work for now
-    // printf("%.*s", SArg(res.cmd_stdout.head->string));
     return true;
 }
 
@@ -1446,7 +1409,7 @@ int main(int argc, char **argv) {
     Command commands[] = {
         {
             .name    = S("add"),
-            .help    = S("add new"),
+            .help    = S("add new expense"),
             .aliases = str_span(S("a")),
             .func    = command_add,
         },
@@ -1488,7 +1451,7 @@ int main(int argc, char **argv) {
         {
             .name    = S("version"),
             .help    = S("print version number"),
-            .aliases = str_span(S("v")),
+            .aliases = str_span(S("ver"), S("v")),
             .func    = command_version,
         },
     };

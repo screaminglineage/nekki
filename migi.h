@@ -1,6 +1,16 @@
 #ifndef MIGI_AMALGAM_H
 #define MIGI_AMALGAM_H
 
+/*
+Some files are disabled by default. To enable them define the following:
+  - random.h         -> #define MIGI_INCLUDE_RANDOM
+  - filepath.h       -> #define MIGI_INCLUDE_FILESYSTEM
+  - dynamic_string.h -> #define MIGI_INCLUDE_FILESYSTEM
+  - dir_walker.h     -> #define MIGI_INCLUDE_FILESYSTEM
+  - filesystem.h     -> #define MIGI_INCLUDE_FILESYSTEM
+  - process.h        -> #define MIGI_INCLUDE_PROCESS
+*/
+
 #if COMPILER_MSVC
 // Disabling microsoft's "security" warnings
 // https://learn.microsoft.com/en-us/cpp/c-runtime-library/security-features-in-the-crt?view=msvc-170#eliminating-deprecation-warnings
@@ -408,6 +418,12 @@ do {                                                \
 
 #define mem_clear(mem) mem_clear_array(mem, 1)
 
+// Push an element into a span
+// WARNING: This is kinda unsafe since it doesnt care
+// about the underlying memory of the span so overflow
+// checks need to be done before calling this macro
+#define span_push(span, item) \
+    (span)->data[(span)->length++] = (item)
 
 // Iterate over a span *by reference*
 // Should be used like span_foreach(&span, i) { ... }
@@ -1721,6 +1737,12 @@ migi_printf_format(2, 3) static Str strf(Arena *arena, const char *fmt, ...);
 static Str str__format(Arena *arena, const char *fmt, va_list args);
 
 
+// Parse i64 from string
+bool i64_from_str_ex(Str string, int64_t *result);
+// Convenience function that returns 0 on parse error
+int64_t i64_from_str(Str string);
+
+
 
 
 static Str str_from_range(char *start, char *end) {
@@ -2166,6 +2188,34 @@ migi_printf_format(2, 3) static Str strf(Arena *arena, const char *fmt, ...) {
 }
 
 
+bool i64_from_str_ex(Str string, int64_t *result) {
+    int64_t num = 0;
+    bool negative = false;
+    if (str_starts_with(string, S("-"))) {
+        negative = true;
+        str_advance(&string, 1);
+    } else if (str_starts_with(string, S("+"))) {
+        str_advance(&string, 1);
+    }
+
+    for (; string.length != 0 && between(string.data[0], '0', '9'); str_advance(&string, 1)) {
+        num = num*10 + string.data[0] - '0';
+    }
+    if (string.length != 0) return false;
+    if (negative) num *= -1;
+
+    *result = num;
+    return true;
+}
+
+
+int64_t i64_from_str(Str string) {
+    int64_t result = 0;
+    i64_from_str_ex(string, &result);
+    return result;
+}
+
+
 #endif // MIGI_STRING_H
 
 #ifndef MIGI_STRING_BUILDER_H
@@ -2387,6 +2437,7 @@ static void sb_push_str(StrBuilder *sb, Str string) {
 }
 
 static void sb_push_cstr(StrBuilder *sb, const char *cstr) {
+    if (!cstr) return;
     size_t length = strlen(cstr);
     sb_push_buffer(sb, cstr, length);
 }
@@ -2398,6 +2449,7 @@ static void sb_push_strspan(StrBuilder *sb, StrSpan str_span) {
 }
 
 static void sb_push_buffer(StrBuilder *sb, const char *buf, size_t length) {
+    if (length == 0) return;
     sb__init(sb);
     arena_copy(sb->arena, char, buf, length);
     sb->length += length;
@@ -3947,11 +3999,15 @@ static Str cli_help_text_opt(Arena *arena, CliOpt opt);
 #define cli_options_list(arena, ...) cli_options_list_opt((arena), (CliOpt){ .cli = &global_cli, __VA_ARGS__ })
 static Str cli_options_list_opt(Arena *arena, CliOpt opt);
 
+// Check if the help flag was set (for auto-help)
+static bool clic_help_was_set(Cli *cli);
+
 // Get the type of a CliArg as a Str
 static Str cli_arg_type_to_str(CliArgType type);
 
 // Lower level function to directly access the options table by name
 static CliArg *cli_arg_by_name(Cli *cli, Str name);
+
 
 #define cli_arg_from_var(var)                            \
     _Generic((var),                                      \
@@ -3967,6 +4023,8 @@ static CliArg *cli_arg_by_name(Cli *cli, Str name);
 #define cli_var_name(var) cli_arg_from_var((var))->name
 #define cli_var_was_set(var) cli_arg_from_var((var))->was_set
 
+// Convenience macro for auto-help on global cli 
+#define cli_help_was_set() clic_help_was_set(&global_cli)
 
 // Get global cli fields
 #define cli_executable() global_cli.executable
@@ -3987,8 +4045,6 @@ static CliArg *cli_arg_by_name(Cli *cli, Str name);
 #define cli_foreach(arg)            clic_foreach(&global_cli, arg)
 #define cli_args_foreach(arg)       clic_args_foreach(&global_cli, arg)
 #define cli_meta_args_foreach(arg)  clic_meta_args_foreach(&global_cli, arg)
-
-
 
 
 threadvar Cli global_cli = {0};
@@ -4118,6 +4174,10 @@ static Str *cli_add_str_opt(Str name, Str help, CliStrOpt opt) {
     assertf(cli__lookup(opt.cli, name) == NULL, "redefinition of option: '%.*s'", SArg(name));
     cli__insert(opt.cli->arena, opt.cli, name, index);
     span_foreach(&opt.aliases, alias) {
+        // TODO: log all the alias conflicts with "redefinition of alias for option: '-foo' was first seen in option: '-bar'"
+        // assertf(cli__lookup(opt.cli, *alias) == NULL, "redefinition of alias: '-%.*s', for option: '-%.*s', first seen for option: '-%.*s'",
+        // SArg(*alias), SArg(arg.name), SArg(cli_arg_by_name(opt.cli, *alias)->name));
+
         assertf(cli__lookup(opt.cli, *alias) == NULL, "redefinition of option: '%.*s'", SArg(name));
         cli__insert(opt.cli->arena, opt.cli, *alias, index);
     }
@@ -4588,6 +4648,14 @@ static Str cli_help_text_opt(Arena *arena, CliOpt opt) {
     arena_temp_release(tmp);
     return sb_to_str(&help_text);
 }
+
+
+static bool clic_help_was_set(Cli *cli) {
+    CliArg *arg = cli_arg_by_name(cli, S("help"));
+    return arg && arg->was_set;
+}
+
+
 
 #endif // MIGI_CLI_PARSE_NEW_H
 
@@ -5644,6 +5712,7 @@ static bool dir_delete_opt(Str filepath, DirDeleteOpt opt);
 #define dir_delete(filepath, ...) dir_delete_opt((filepath), (DirDeleteOpt){__VA_ARGS__})
 
 // TODO: Rename these to cwd_*
+// TODO: always return paths with forward slashes, even on windows
 static Str get_cwd(Arena *arena);
 static bool set_cwd(Str cwd);
 static Str get_cwd_executable(Arena *arena);
@@ -6386,8 +6455,6 @@ typedef struct {
 typedef struct {
     int code;               // exit code of the program that was ran
     bool error;             // true if there was an error in running the command (TODO: never set for linux)
-    StrList cmd_stdout;
-    StrList cmd_stderr;
 } CmdResult;
 
 // NOTE: These two are separate since `str_span("foo")` is suprisingly valid.
@@ -6405,10 +6472,9 @@ typedef struct {
 
 
 typedef struct {
-    // TODO: implement these
-    Arena *arena;           // arena to store captured output in (must be set if those options are provided)
-    bool capture_stdout;
-    bool capture_stderr;
+    // TODO: implement these for linux
+    StrBuilder *stdout_sb;
+    StrBuilder *stderr_sb;
 
     bool shell;             // run through the shell
     bool background;        // run in background (only possible when running through shell)
@@ -6490,6 +6556,40 @@ void win32_push_quoted_cmdline(StrBuilder *quoted, StrList *cmd) {
     }
 }
 
+bool read_pipe(StrBuilder *sb, HANDLE pipe, bool *over) {
+    // PeekNamedPipe is required since ReadFile is a blocking operation
+    // If ReadFile is called while the child process is writing to a different
+    // pipe, it may deadlock since the other pipe will never be read from until
+    // this blocking read is complete, but it cannot start until the child's write
+    // ends.
+    DWORD available;
+    if (!PeekNamedPipe(pipe, NULL, 0, NULL, &available, NULL)) {
+        if (GetLastError() != ERROR_BROKEN_PIPE) return false;
+
+        *over = true;
+        return true;
+    }
+
+    if (available == 0) return true;
+
+    size_t buffer_size = 4096;
+    char *buffer = arena_push(sb->arena, char, 4096);
+
+    DWORD bytes_read;
+    if (!ReadFile(pipe, buffer, (DWORD)buffer_size, &bytes_read, NULL)) {
+        if (GetLastError() != ERROR_BROKEN_PIPE) return false;
+
+        *over = true;
+        return true;
+    }
+
+    size_t extra = buffer_size - bytes_read;
+    arena_pop(sb->arena, char, extra);
+    sb->length += bytes_read;
+
+    return true;
+}
+
 
 static CmdResult cmd_run_opt(Cmd *cmd, CmdOpt opt) {
     CmdResult result = {0};
@@ -6510,8 +6610,50 @@ static CmdResult cmd_run_opt(Cmd *cmd, CmdOpt opt) {
 
     win32_push_quoted_cmdline(&command_line, &cmd->args);
 
-    STARTUPINFO info = { .cb = sizeof(info) };
-    PROCESS_INFORMATION process_info;
+    bool capture_output = opt.stdout_sb || opt.stderr_sb;
+    HANDLE stdout_read  = NULL;
+    HANDLE stdout_write = NULL;
+
+    HANDLE stderr_read  = NULL;
+    HANDLE stderr_write = NULL;
+
+    HANDLE input = INVALID_HANDLE_VALUE;
+    PROCESS_INFORMATION process_info = {0};
+
+    STARTUPINFO info = {0};
+    info.cb = sizeof(info);
+
+    if (capture_output) {
+        SECURITY_ATTRIBUTES security_attrs = {
+            .nLength              = sizeof(security_attrs),
+            .bInheritHandle       = TRUE,
+            .lpSecurityDescriptor = NULL
+        };
+
+        if (opt.stdout_sb) {
+            sb__init(opt.stdout_sb);
+            if (!CreatePipe(&stdout_read, &stdout_write, &security_attrs, 0)) goto end;
+            if (!SetHandleInformation(stdout_read, HANDLE_FLAG_INHERIT, 0)) goto end;
+        }
+
+        if (opt.stderr_sb) {
+            sb__init(opt.stderr_sb);
+            if (!CreatePipe(&stderr_read, &stderr_write, &security_attrs, 0)) goto end;
+            if (!SetHandleInformation(stderr_read, HANDLE_FLAG_INHERIT, 0)) goto end;
+        }
+
+        // Redirect stdin to NUL
+        input = CreateFileA("NUL", GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                            &security_attrs, OPEN_EXISTING, 0, NULL);
+
+        if (input == INVALID_HANDLE_VALUE) goto end;
+
+        info.dwFlags    = STARTF_USESTDHANDLES;
+        info.hStdInput  = input;
+        info.hStdOutput = stdout_write;
+        info.hStdError  = stderr_write;
+    }
+
     char *command_line_cstr = (char *)sb_to_cstr(&command_line);
     migi_log(Log_Info, "Running: '%s'", command_line_cstr);
     if (!CreateProcessA(NULL, command_line_cstr, NULL, NULL, true, 0, NULL, NULL, &info, &process_info)) {
@@ -6519,6 +6661,27 @@ static CmdResult cmd_run_opt(Cmd *cmd, CmdOpt opt) {
                 SArg(cmd->args.head->string), SArg(str_last_error(tmp.arena)));
         result.error = true;
         goto end;
+    }
+
+    if (capture_output) {
+        CloseHandle(stdout_write);
+        stdout_write = NULL;
+        CloseHandle(stderr_write);
+        stderr_write = NULL;
+        CloseHandle(input);
+        input = INVALID_HANDLE_VALUE;
+
+        bool stdout_over = !opt.stdout_sb;
+        bool stderr_over = !opt.stderr_sb;
+        while (!(stdout_over && stderr_over)) {
+            if (!stdout_over) {
+                if (!read_pipe(opt.stdout_sb, stdout_read, &stdout_over)) goto end;
+            }
+
+            if (!stderr_over) {
+                if (!read_pipe(opt.stderr_sb, stderr_read, &stderr_over)) goto end;
+            }
+        }
     }
 
     if (WaitForSingleObject(process_info.hProcess, INFINITE) == WAIT_FAILED) {
@@ -6535,11 +6698,17 @@ static CmdResult cmd_run_opt(Cmd *cmd, CmdOpt opt) {
     }
     result.code = exit_code;
 
-    CloseHandle(process_info.hProcess);
-    CloseHandle(process_info.hThread);
 
 end:
-    arena_rewind(tmp);
+    if (stdout_read)              CloseHandle(stdout_read);
+    if (stdout_write)                   CloseHandle(stdout_write);
+    if (stderr_read)              CloseHandle(stderr_read);
+    if (stderr_write)                   CloseHandle(stderr_write);
+    if (input != INVALID_HANDLE_VALUE) CloseHandle(input);
+    if (process_info.hProcess)         CloseHandle(process_info.hProcess);
+    if (process_info.hThread)          CloseHandle(process_info.hThread);
+
+    if (cmd->owns_arena) arena_rewind(tmp);
 
     if (!opt.no_reset) {
         cmd_reset(cmd);

@@ -45,9 +45,25 @@ void command_to_args(Arena *arena, char **command_args, StrList *command) {
 }
 
 static Cmd prepare_compiler(Str compiler, bool optimize, bool sanitizers, Str filename, Str output_path) {
-    unused(sanitizers);
     Cmd command = {0};
+
     cmd_push(&command, compiler);
+
+    // Get git commit hash
+    {
+        Cmd git_cmd = {.arena=command.arena};
+        cmd_push_many(&git_cmd, S("git"), S("rev-parse"), S("HEAD"));
+        StrBuilder sb = {.arena=command.arena};
+        CmdResult res = cmd_run(&git_cmd, .stdout_sb=&sb, .no_log_cmd=true);
+
+        Str version = S("unknown");
+        if (!res.error && res.code == 0) {
+            version = str_trim(sb_to_str(&sb, .no_reset=true));
+        }
+
+        Str macro = strf(command.arena, "-DNEKKI_GIT_COMMIT_HASH=%.*s", SArg(version));
+        cmd_push(&command, macro);
+    }
 
 #if OS_LINUX
     cmd_push(&command, filename);
