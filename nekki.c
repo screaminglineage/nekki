@@ -279,9 +279,28 @@ bool iso_date_validate(Str date_to_validate) {
 DateTime get_prev_month(DateTime datetime) {
     DateTime result = datetime;
 
-    result.year  = (datetime.month == Month_Jan)? datetime.year - 1: datetime.year,
-    result.month = (datetime.month == Month_Jan)? Month_Dec        : datetime.month - 1,
-    result.day   = 1;
+    if (result.month == Month_Jan) {
+        result.year -= 1;
+        result.month = Month_Dec;
+    } else {
+        result.month -= 1;
+    }
+    result.day = 1;
+
+    return result;
+}
+
+
+DateTime get_next_month(DateTime datetime) {
+    DateTime result = datetime;
+
+    if (result.month == Month_Dec) {
+        result.year += 1;
+        result.month = Month_Jan;
+    } else {
+        result.month += 1;
+    }
+    result.day = 1;
 
     return result;
 }
@@ -804,21 +823,23 @@ void print_expenses(sqlite3_stmt *stmt, bool display_time_in_utc) {
 
 // NOTE: returns the total number of parameters to be bound
 int sql_push_filters(StrBuilder *sql, bool all, StrList tags, DateTime start, DateTime end) {
-    if (!all) {
-        sb_push(sql, S(" where"));
-        sql_push_datetime_range(sql, start, end);
+    if (!all || tags.length != 0) sb_push(sql, S(" where"));
 
-        if (tags.length != 0) {
-            sb_push(sql, S(" and ("));
-            for (size_t i = 0; i < tags.length - 1; i++) {
-                sb_push(sql, S(" tag = ? OR"));
-            }
-            sb_push(sql, S(" tag = ?)"));
+    if (!all) sql_push_datetime_range(sql, start, end);
+
+    if (tags.length != 0) {
+        if (!all) sb_push(sql, S(" and"));
+
+        sb_push(sql, S(" ("));
+        for (size_t i = 0; i < tags.length - 1; i++) {
+            sb_push(sql, S(" tag = ? OR"));
         }
+        sb_push(sql, S(" tag = ?)"));
     }
 
     return (int)tags.length;
 }
+
 
 bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite3 *db) {
     unused(program_name);
@@ -887,10 +908,22 @@ bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite
     DateTime now = datetime_now(DateTime_Local);
     mem_clear_array(now.time, array_len(now.time));
 
-    DateTime range_start = get_prev_month(now);
-    range_start.day = last_working_day_of_month(range_start);
+    int16_t last_working_day_current_month = last_working_day_of_month(now);
 
-    DateTime range_end = get_next_day(now);
+    DateTime range_start, range_end;
+    if (now.day == last_working_day_current_month) {
+        range_start = now;
+        range_end     = get_next_month(now);
+        range_end.day = last_working_day_of_month(range_end);
+
+    } else {
+        range_start     = get_prev_month(now);
+        range_start.day = last_working_day_of_month(range_start);
+
+        range_end     = now;
+        range_end.day = last_working_day_current_month;
+    }
+
 
     if (month->length != 0 || day->length != 0) {
         DateTime datetime = {0};
@@ -1009,7 +1042,6 @@ bool command_edit(Command *self, Str program_name, int argc, char **argv, sqlite
 
     Str *date       = cli_add_str(S("date"),  S("set date (in 'yyyy-mm-dd' or 'today')"),   .aliases = str_span(S("d")),  .cli = &cli);
     Str *time       = cli_add_str(S("time"),  S("set time (in 'hh[:mm[:ss]][am/pm]' or 'now')"),   .aliases = str_span(S("t")),  .cli = &cli);
-
 
     StrList *all    = cli_add_list(S("all"),  S("edit all"),   .aliases = str_span(S("a")),  .cli = &cli);
     StrList *delete = cli_add_list(S("delete"), S("delete entries"),  .aliases = str_span(S("del")), .cli = &cli);
