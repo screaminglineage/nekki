@@ -1199,6 +1199,45 @@ end:
 }
 
 
+bool command_search(Command *self, Str program_name, int argc, char **argv, sqlite3 *db) {
+    bool result = false;
+
+    Cli cli = {0};
+    if (!cli_parse_args(argc, argv, .help = self->help, .executable=program_name, .ignore_first=true, .cli = &cli)) return false;
+
+    if (cli.pos_args.length == 0) {
+        log_error("at least 1 search term is required");
+        return false;
+    }
+
+    sqlite3_stmt *stmt;
+    Str sql = S("select * from expenses where tag like '%' || ? || '%' or info like '%' || ? || '%'");
+    if (sqlite3_prepare_v2(db, sql.data, sql.length, &stmt, NULL)) goto end;
+
+    strlist_foreach(&cli.pos_args, args) {
+        Str search = args->string;
+
+        if (sqlite3_reset(stmt)) goto end;
+        if (sqlite3_bind_text(stmt, 1, search.data, search.length, SQLITE_STATIC)) goto end;
+        if (sqlite3_bind_text(stmt, 2, search.data, search.length, SQLITE_STATIC)) goto end;
+
+        int ret;
+        for (ret = sqlite3_step(stmt); ret == SQLITE_ROW; ret = sqlite3_step(stmt)) {
+            print_expenses(stmt, false);
+        }
+        if (ret != SQLITE_DONE) goto end;
+    }
+
+    result = true;
+end:
+    sqlite3_finalize(stmt);
+
+    return result;
+}
+
+
+
+
 bool command_sql(Command *self, Str program_name, int argc, char **argv, sqlite3 *db) {
     unused(program_name);
     Cli cli = {0};
@@ -1446,12 +1485,6 @@ int main(int argc, char **argv) {
             .func    = command_add,
         },
         {
-            .name    = S("stats"),
-            .help    = S("show stats"),
-            .aliases = str_span(S("stat"), S("s")),
-            .func    = command_stat,
-        },
-        {
             .name    = S("list"),
             .help    = S("list expenses"),
             .aliases = str_span(S("ls"), S("l")),
@@ -1462,6 +1495,18 @@ int main(int argc, char **argv) {
             .help    = S("edit expenses"),
             .aliases = str_span(S("e")),
             .func    = command_edit,
+        },
+        {
+            .name    = S("search"),
+            .help    = S("search for text in fields"),
+            .aliases = str_span(S("se"), S("s")),
+            .func    = command_search
+        },
+        {
+            .name    = S("stats"),
+            .help    = S("show stats"),
+            .aliases = str_span(S("stat")),
+            .func    = command_stat,
         },
         {
             .name    = S("sql"),
