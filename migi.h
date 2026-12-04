@@ -321,6 +321,11 @@ typedef enum {
 #define macro_concat(A, B) macro__concat(A, B)
 #define make_unique(a) macro_concat(a, __LINE__)
 
+// Converts a name to a string literal
+// Eg: stringify(FOO) -> "FOO"
+#define stringify__impl(x) #x
+#define stringify(x) stringify__impl(x)
+
 // Checks that `obj` is a pointer to `type`
 // This can be helpful to typecheck macros which take in a pointer and a type to
 // ensure that they are the same. See `ring_buffer.h` for an example
@@ -3850,6 +3855,9 @@ static bool sb_to_file_opt(StrBuilder *sb, Str filename, StrBuilderOpt opt) {
 #ifndef MIGI_CLI_PARSE_NEW_H
 #define MIGI_CLI_PARSE_NEW_H
 
+// TODO: allow empty values (--foo=""), which will still set the was_set flag
+// Empty values and unset values can be differentiated easily due to this flag any way
+
 #include <inttypes.h>
 
 // Maximum number of options supported
@@ -3921,8 +3929,8 @@ typedef struct {
     StrSpan aliases;       // aliases that map to the same option
     Cli *cli;              // cli context to store options         [default: uses global cli context]
 } CliStrOpt;
-// Str *cli_add_str(name, help, ...)
-static Str *cli_add_str_opt(Str name, Str help, CliStrOpt opt);
+// Str *cli_str(name, help, ...)
+static Str *cli_str_opt(Str name, Str help, CliStrOpt opt);
 
 typedef struct {
     bool required;
@@ -3930,8 +3938,8 @@ typedef struct {
     StrSpan aliases;
     Cli *cli;
 } CliIntOpt;
-// int64_t *cli_add_int(name, help, ...)
-static int64_t *cli_add_i64_opt(Str name, Str help, CliIntOpt opt);
+// int64_t *cli_int(name, help, ...)
+static int64_t *cli_i64_opt(Str name, Str help, CliIntOpt opt);
 
 typedef struct {
     bool takes_arg;   // whether to take an argument, supported arguments: `1`, `0`, `y[es]`, `n[o]` `true`, `false` (case insensitive)
@@ -3940,8 +3948,8 @@ typedef struct {
     StrSpan aliases;
     Cli *cli;
 } CliBoolOpt;
-// bool *cli_add_bool(name, help, ...)
-static bool *cli_add_bool_opt(Str name, Str help, CliBoolOpt opt);
+// bool *cli_bool(name, help, ...)
+static bool *cli_bool_opt(Str name, Str help, CliBoolOpt opt);
 
 typedef struct {
     bool required;
@@ -3949,8 +3957,8 @@ typedef struct {
     StrSpan aliases;
     Cli *cli;
 } CliDoubleOpt;
-// double *cli_add_double(name, help, ...)
-static double *cli_add_double_opt(Str name, Str help, CliDoubleOpt opt);
+// double *cli_double(name, help, ...)
+static double *cli_double_opt(Str name, Str help, CliDoubleOpt opt);
 
 // TODO: maybe add support for default list values
 // However it might not really be needed for most use cases of list
@@ -3958,7 +3966,7 @@ static double *cli_add_double_opt(Str name, Str help, CliDoubleOpt opt);
 // If added should probably be a StrSpan. During the validation stage,
 // if there are default values they will be added if there are missing string
 // values.
-// For example, cli_add_list(/* ... */, .nargs=3, .value=str_span("a", "b", "c", "d", "e"))
+// For example, cli_list(/* ... */, .nargs=3, .value=str_span("a", "b", "c", "d", "e"))
 // and -list=x,y,z will result in list being ["x", "y", "z", "d", "e"]
 // Storing the default value as a StrSpan will allow easily copying the items,
 // starting from a particular index like mentioned above
@@ -3971,7 +3979,7 @@ typedef struct {
     StrSpan aliases;
     Cli *cli;
 } CliListStrOpt;
-// StrList *cli_add_list(name, help, ...)
+// StrList *cli_list(name, help, ...)
 static StrList *cli_list_str_opt(Str name, Str help, CliListStrOpt opt);
 
 
@@ -4019,7 +4027,7 @@ static CliArg *cli_arg_by_name(Cli *cli, Str name);
     )
 
 
-// Convenience macros for operating on variables returned by `cli_add_*` functions
+// Convenience macros for operating on variables returned by `cli_*` functions
 #define cli_var_name(var) cli_arg_from_var((var))->name
 #define cli_var_was_set(var) cli_arg_from_var((var))->was_set
 
@@ -4056,31 +4064,31 @@ threadvar Cli global_cli = {0};
     })
 
 
-#define cli_add_str(name, help, ...)               \
-    cli_add_str_opt((name), (help), (CliStrOpt) {  \
+#define cli_str(name, help, ...)              \
+    cli_str_opt((name), (help), (CliStrOpt) { \
+        .cli = &global_cli,                   \
+        __VA_ARGS__                           \
+    })
+
+#define cli_i64(name, help, ...)             \
+    cli_i64_opt((name), (help), (CliIntOpt){ \
+        .cli = &global_cli,                  \
+        __VA_ARGS__                          \
+    })
+
+#define cli_bool(name, help, ...)              \
+    cli_bool_opt((name), (help), (CliBoolOpt){ \
+        .cli = &global_cli,                    \
+        __VA_ARGS__                            \
+    })
+
+#define cli_double(name, help, ...)                \
+    cli_double_opt((name), (help), (CliDoubleOpt){ \
         .cli = &global_cli,                        \
         __VA_ARGS__                                \
     })
 
-#define cli_add_i64(name, help, ...)               \
-    cli_add_i64_opt((name), (help), (CliIntOpt){   \
-        .cli = &global_cli,                        \
-        __VA_ARGS__                                \
-    })
-
-#define cli_add_bool(name, help, ...)              \
-    cli_add_bool_opt((name), (help), (CliBoolOpt){ \
-        .cli = &global_cli,                        \
-        __VA_ARGS__                                \
-    })
-
-#define cli_add_double(name, help, ...)                \
-    cli_add_double_opt((name), (help), (CliDoubleOpt){ \
-        .cli = &global_cli,                            \
-        __VA_ARGS__                                    \
-    })
-
-#define cli_add_list(name, help, ...)                 \
+#define cli_list(name, help, ...)                     \
     cli_list_str_opt((name), (help), (CliListStrOpt){ \
         .cli = &global_cli,                           \
         .nargs = CLI_NARGS_INF,                       \
@@ -4156,7 +4164,7 @@ static uint32_t *cli__lookup(Cli *cli, Str key) {
 }
 
 
-static Str *cli_add_str_opt(Str name, Str help, CliStrOpt opt) {
+static Str *cli_str_opt(Str name, Str help, CliStrOpt opt) {
     CliArg arg = {
         .name        = name,
         .help        = help,
@@ -4185,7 +4193,7 @@ static Str *cli_add_str_opt(Str name, Str help, CliStrOpt opt) {
     return &opt.cli->args[index].as_str;
 }
 
-static int64_t *cli_add_i64_opt(Str name, Str help, CliIntOpt opt) {
+static int64_t *cli_i64_opt(Str name, Str help, CliIntOpt opt) {
     CliArg arg = {
         .name        = name,
         .help        = help,
@@ -4210,7 +4218,7 @@ static int64_t *cli_add_i64_opt(Str name, Str help, CliIntOpt opt) {
     return &opt.cli->args[index].as_int;
 }
 
-static bool *cli_add_bool_opt(Str name, Str help, CliBoolOpt opt) {
+static bool *cli_bool_opt(Str name, Str help, CliBoolOpt opt) {
     CliArg arg = {
         .name         = name,
         .help         = help,
@@ -4235,7 +4243,7 @@ static bool *cli_add_bool_opt(Str name, Str help, CliBoolOpt opt) {
     return &opt.cli->args[index].as_bool;
 }
 
-static double *cli_add_double_opt(Str name, Str help, CliDoubleOpt opt) {
+static double *cli_double_opt(Str name, Str help, CliDoubleOpt opt) {
     CliArg arg = {
         .name           = name,
         .help           = help,
@@ -4436,7 +4444,7 @@ static bool cli_parse_args_opt(int argc, char **argv, CliParseOpt opt) {
     // Insert help option and handle it if it wasnt provided
     bool handle_help_flag = false;
     if (!cli__lookup(opt.cli, S("help"))) {
-        cli_add_bool_opt(S("help"), S("show this help message"),
+        cli_bool_opt(S("help"), S("show this help message"),
             (CliBoolOpt){
                 .aliases = str_span_new(cli_arena, S("h")),
                 .cli     = opt.cli,
@@ -6700,19 +6708,17 @@ static CmdResult cmd_run_opt(Cmd *cmd, CmdOpt opt) {
 
 
 end:
-    if (stdout_read)              CloseHandle(stdout_read);
-    if (stdout_write)                   CloseHandle(stdout_write);
-    if (stderr_read)              CloseHandle(stderr_read);
-    if (stderr_write)                   CloseHandle(stderr_write);
+    if (stdout_read)                   CloseHandle(stdout_read);
+    if (stdout_write)                  CloseHandle(stdout_write);
+    if (stderr_read)                   CloseHandle(stderr_read);
+    if (stderr_write)                  CloseHandle(stderr_write);
     if (input != INVALID_HANDLE_VALUE) CloseHandle(input);
     if (process_info.hProcess)         CloseHandle(process_info.hProcess);
     if (process_info.hThread)          CloseHandle(process_info.hThread);
 
-    if (cmd->owns_arena) arena_rewind(tmp);
 
-    if (!opt.no_reset) {
-        cmd_reset(cmd);
-    }
+    if (cmd->owns_arena) arena_rewind(tmp);
+    if (!opt.no_reset) cmd_reset(cmd);
 
     MIGI_GLOBAL_LOG_LEVEL = prev_log_level;
     return result;

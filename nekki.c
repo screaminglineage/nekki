@@ -1,9 +1,20 @@
 // TODO: print error messages for all sqlite3 functions on failure
-// TODO: make a function that takes the data and adds them to the expense table and call
-// that from both command_add and command_import (this might require the TODO from db_prepare_and_run)
+// TODO: make a function that takes the data and adds them to the expense table
+// and call that from both command_add and command_import (this might require
+// the TODO from db_prepare_and_run)
 // TODO: init an arena and pass it into each function
 // TODO: rename `price` to `amount` instead
 // TODO: clean up the display of tabled data
+// TODO: make funds into a sub-sub command (factor out the subcommand system into functions)
+// TODO: add a target to each fund, and print a progress bar until its reached 
+// TODO: find each occurence of strlist_pop which checks if the list isnt empty
+// beforehand, and remove that check since strlist_pop already checks for that
+// case and returns an empty string
+// TODO: add a new column that stores the fund id as a foreign key on expenses which are `add-fund`
+
+// TODO: add a `fund edit` subcommand similar to the `edit` subcommand
+// TODO: it might be easier to make a general editing feature that is used by both the edit subcommands
+// that act on different tables
 
 
 #include <stdbool.h>
@@ -24,13 +35,7 @@
 #endif
 
 
-// TODO: rename these and move to migi
-// Converts a name to a string literal
-#define STR_IMPL(x) #x
-#define STR(x) STR_IMPL(x)
-
-
-// NOTE: the order and size of elements matters in this struct
+// NOTE: the order and size of elements matters in this struct (TODO: does it still matter now, after creating the union??)
 typedef struct {
     union {
         struct {
@@ -469,21 +474,30 @@ struct Command {
 
 
 typedef enum {
+    // Expenses fields
     DBField_Id,
     DBField_Price,
     DBField_Tag,
     DBField_Info,
     DBField_Datetime,
 
+    // Funds fields
+    DBField_Fund_Amount_Default,
+
     DBField_Count
 } DBField;
 
 const char *db_field_names[] = {
+    // Expenses fields
     [DBField_Id]       = "id",
     [DBField_Price]    = "price",
     [DBField_Tag]      = "tag",
     [DBField_Info]     = "info",
     [DBField_Datetime] = "datetime",
+
+
+    // Funds fields
+    [DBField_Fund_Amount_Default] = "amount_default",
 };
 
 static_assert(array_len(db_field_names) == DBField_Count, "the number of database fields have changed");
@@ -513,6 +527,20 @@ bool db_init(Str db_name, sqlite3 **db) {
 
     if (sqlite3_exec(*db, str_to_cstr(t.arena, expenses_table), NULL, NULL, &error_msg)) {
         migi_log(Log_Error, "Failed to create table 'expenses': '%s'", error_msg);
+        goto end;
+    }
+
+    Str funds_table = S(
+        "create table if not exists funds("
+          " id integer primary key not null,"
+          " name varchar not null unique,"
+          " amount_default integer not null,"
+          " amount_total integer not null default 0,"
+          " info varchar,"
+          " datetime datetime default current_timestamp);");
+
+    if (sqlite3_exec(*db, str_to_cstr(t.arena, funds_table), NULL, NULL, &error_msg)) {
+        migi_log(Log_Error, "Failed to create table 'funds': '%s'", error_msg);
         goto end;
     }
 
@@ -558,6 +586,64 @@ bool db_prepare_and_run(sqlite3 *db, Str sql, StrSpan to_bind) {
 }
 
 
+// TODO: make  field_by_* functions take in the table name
+bool db_field_by_name(sqlite3 *db, Str name, DBField field, void *value) {
+    bool found = false;
+    Temp tmp = arena_temp();
+
+    Str sql = strf(tmp.arena, "select %s from funds where name = ?;", db_field_names[field]);
+
+    sqlite3_stmt *stmt;
+    if (sqlite3_prepare_v2(db, sql.data, sql.length, &stmt, NULL)) goto end;
+    if (sqlite3_bind_text(stmt, 1, name.data, name.length, SQLITE_STATIC)) goto end;
+
+    if (sqlite3_step(stmt) != SQLITE_ROW) goto end;
+
+    // no need to extract the value if the pointer was NULL
+    if (!value) {
+        found = true;
+        goto end;
+    }
+
+    switch (field) {
+        case DBField_Id:
+        case DBField_Price:
+        case DBField_Fund_Amount_Default: {
+            *(int64_t *)(value) = sqlite3_column_int(stmt, 0);
+        } break;
+
+        case DBField_Tag:
+        case DBField_Info: {
+            // TODO: is it safe to cast the return value (unsigned char *) to char *?
+            const char *cstr = (const char *)sqlite3_column_text(stmt, 0);
+            *(Str *)(value) = str_from_cstr(cstr);
+        } break;
+
+        case DBField_Datetime: {
+            DateTime *datetime = value;
+
+            const char *cstr = (const char *)sqlite3_column_text(stmt, 0);
+            Str str = str_from_cstr(cstr);
+
+            StrCut cut = str_cut(str, S(" "));
+            if (!cut.found) goto end;
+
+            if (!date_from_str(cut.head, datetime)) goto end;
+            if (!time_from_str(cut.tail, datetime)) goto end;
+        } break;
+
+        case DBField_Count:
+            migi_unreachable();
+        break;
+    }
+
+    found = true;
+end:
+    arena_temp_release(tmp);
+    return found;
+}
+
+
 bool db_field_by_id(sqlite3 *db, int64_t id, DBField field, void *value) {
     bool found = false;
     Temp tmp = arena_temp();
@@ -577,20 +663,13 @@ bool db_field_by_id(sqlite3 *db, int64_t id, DBField field, void *value) {
     }
 
     switch (field) {
-        case DBField_Id: {
+        case DBField_Id:
+        case DBField_Price:
+        case DBField_Fund_Amount_Default: {
             *(int64_t *)(value) = sqlite3_column_int(stmt, 0);
         } break;
 
-        case DBField_Price: {
-            *(int64_t *)(value) = sqlite3_column_int(stmt, 0);
-        } break;
-
-        case DBField_Tag: {
-            // TODO: is it safe to cast the return value (unsigned char *) to char *?
-            const char *cstr = (const char *)sqlite3_column_text(stmt, 0);
-            *(Str *)(value) = str_from_cstr(cstr);
-        } break;
-
+        case DBField_Tag:
         case DBField_Info: {
             // TODO: is it safe to cast the return value (unsigned char *) to char *?
             const char *cstr = (const char *)sqlite3_column_text(stmt, 0);
@@ -675,13 +754,19 @@ bool db_run_and_output(sqlite3 *db, Str sql) {
 }
 
 
+
 // NOTE: parses [+-]?[0-9]+.?[0-9]* into a price in the lowest currency denomination
 // defaults to an expense (negative) if no sign is provided
 // Eg.  123    => -12300
 //     -456    => -45600
 //       25.67 => -2567
 //     +42.11  =>  4211
-bool price_parse(Str price, int64_t *price_i64) {
+
+typedef enum {
+    PriceParse_Negate = bit(0),
+} PriceParseFlags;
+
+bool price_parse(Str price, int64_t *price_i64, PriceParseFlags flags) {
     Temp tmp = arena_temp();
 
     char *price_cstr = str_to_cstr(tmp.arena, price);
@@ -701,8 +786,10 @@ bool price_parse(Str price, int64_t *price_i64) {
     *price_i64 = price_int * 100 + price_fract;
 
     // treat no sign as a negative value
-    if (!(str_starts_with(price, S("+")) || str_starts_with(price, S("-")))) {
-        *price_i64 = -*price_i64;
+    if (flags & PriceParse_Negate) {
+        if (!(str_starts_with(price, S("+")) || str_starts_with(price, S("-")))) {
+            *price_i64 = -*price_i64;
+        }
     }
 
     arena_temp_release(tmp);
@@ -717,11 +804,11 @@ bool command_add(Command *self, Str program_name, int argc, char **argv, sqlite3
 
     unused(program_name);
     Cli cli = {0};
-    Str *date   = cli_add_str(S("date"), S("add expense date (in 'yyyy-mm-dd' or 'today') [default: today]"), 
+    Str *date   = cli_str(S("date"), S("add expense date (in 'yyyy-mm-dd' or 'today') [default: today]"), 
                               .aliases=str_span(S("d")),  .cli=&cli);
-    Str *time   = cli_add_str(S("time"), S("add expense time (in 'hh[:mm[:ss]][am/pm]' or 'now') [default: now]"), 
+    Str *time   = cli_str(S("time"), S("add expense time (in 'hh[:mm[:ss]][am/pm]' or 'now') [default: now]"), 
                               .aliases=str_span(S("t")),  .cli=&cli);
-    bool *defer = cli_add_bool(S("defer"), S("defer payment until next month"), .aliases=str_span(S("df")), .cli=&cli);
+    bool *defer = cli_bool(S("defer"), S("defer payment until next month"), .aliases=str_span(S("df")), .cli=&cli);
 
     if (!cli_parse_args(argc, argv, .help = self->help, .executable=program_name, .ignore_first=true, .cli = &cli)) return false;
 
@@ -732,7 +819,7 @@ bool command_add(Command *self, Str program_name, int argc, char **argv, sqlite3
 
     Str price_str  = strlist_pop(&cli.pos_args);
     int64_t price;
-    if (!price_parse(price_str, &price)) {
+    if (!price_parse(price_str, &price, PriceParse_Negate)) {
         log_error("invalid value for price: '%.*s'", SArg(price_str));
         goto end;
     }
@@ -777,6 +864,7 @@ void sql_push_datetime(StrBuilder *sql, DateTime datetime) {
             datetime.hour, datetime.min, datetime.sec);
 }
 
+
 // NOTE: this is an exclusive range: `[start, end)`
 void sql_push_datetime_range(StrBuilder *sql, DateTime start, DateTime end) {
     sb_push(sql, " datetime >= ");
@@ -801,9 +889,8 @@ void print_expenses(sqlite3_stmt *stmt, bool display_time_in_utc) {
     }
 
     // TODO: is it safe to cast the return value (unsigned char *) to char *?
-    const char *datetime_cstr = (const char *)sqlite3_column_text(stmt, 4);
-
-    Str datetime_iso = str_from_cstr(datetime_cstr);
+    const char *datetime_iso_cstr = (const char *)sqlite3_column_text(stmt, 4);
+    Str datetime_iso = str_from_cstr(datetime_iso_cstr);
     StrCut cut = str_cut(datetime_iso, S(" "));
     assertf(cut.found, "ISO time is fucked!");
 
@@ -841,6 +928,25 @@ int sql_push_filters(StrBuilder *sql, bool all, StrList tags, DateTime start, Da
 }
 
 
+// NOTE: Returns the index of the flag that is set, or -1 if multiple were set
+bool check_mutually_exclusive(CliArg **mutually_exclusive, size_t mutually_exclusive_length, int *set_index) {
+    int set = -1;
+    for (int i = 0; i < mutually_exclusive_length; i++) {
+        if (mutually_exclusive[i]->was_set) {
+            if (set != -1) {
+                log_error("options '-%.*s' and '-%.*s' are mutually exclusive",
+                        SArg(mutually_exclusive[set]->name), SArg(mutually_exclusive[i]->name));
+                return false;
+            }
+            set = i;
+        }
+    }
+
+    if (set_index) *set_index = set;
+    return true;
+}
+
+
 bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite3 *db) {
     unused(program_name);
 
@@ -848,21 +954,21 @@ bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite
     Temp tmp = arena_temp();
 
     Cli cli = {0};
-    bool *net  = cli_add_bool(S("net"), S("show net total only"),  .aliases = str_span(S("n")), .cli = &cli);
-    Str *month = cli_add_str(S("month"), S("list expenses for month (in yyyy-mm)"), .aliases = str_span(S("m")), .cli = &cli);
-    Str *day   = cli_add_str(S("day"), S("list expenses for day (in yyyy-mm-dd)"), .aliases = str_span(S("d")), .cli = &cli);
+    bool *net  = cli_bool(S("net"), S("show net total only"),  .aliases = str_span(S("n")), .cli = &cli);
+    Str *month = cli_str(S("month"), S("list expenses for month (in yyyy-mm)"), .aliases = str_span(S("m")), .cli = &cli);
+    Str *day   = cli_str(S("day"), S("list expenses for day (in yyyy-mm-dd)"), .aliases = str_span(S("d")), .cli = &cli);
 
     StrSpan sort_fields = str_span(S("insert"), S("insertion"), S("price"), S("tag"), S("info"), S("date"), S("datetime"));
     Str sort_fields_help = S("insert[ion]/price/tag/info/date[time]");
 
-    Str *sort  = cli_add_str(S("sort"), strf(tmp.arena, "sort by: %.*s", SArg(sort_fields_help)),
+    Str *sort  = cli_str(S("sort"), strf(tmp.arena, "sort by: %.*s", SArg(sort_fields_help)),
                              .value=S("datetime"), .aliases = str_span(S("s")), .cli = &cli);
-    bool *desc  = cli_add_bool(S("desc"), S("sort in descending order"), .cli = &cli);
-    bool *all   = cli_add_bool(S("all"), S("list out all entries"), .aliases = str_span(S("a")), .cli = &cli);
-    bool *utc   = cli_add_bool(S("utc"), S("display time in UTC"), .cli = &cli);
-    bool *today = cli_add_bool(S("today"), S("filter entries from today"), .aliases = str_span(S("td")), .cli = &cli);
+    bool *desc  = cli_bool(S("desc"), S("sort in descending order"), .cli = &cli);
+    bool *all   = cli_bool(S("all"), S("list out all entries"), .aliases = str_span(S("a")), .cli = &cli);
+    bool *utc   = cli_bool(S("utc"), S("display time in UTC"), .cli = &cli);
+    bool *today = cli_bool(S("today"), S("filter entries from today"), .aliases = str_span(S("td")), .cli = &cli);
 
-    StrList *tag = cli_add_list(S("tag"), S("filter by tags"), .cli = &cli);
+    StrList *tag = cli_list(S("tag"), S("filter by tags"), .cli = &cli);
 
     if (!cli_parse_args(argc, argv, .help = self->help, .executable=program_name, .ignore_first=true, .cli = &cli)) goto end;
 
@@ -880,25 +986,13 @@ bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite
         }
     }
 
-    // -all, -month, -day, -today are mutually exclusive
     CliArg *mutually_exclusive[] = {
         cli_arg_from_var(all),
         cli_arg_from_var(month),
         cli_arg_from_var(day),
         cli_arg_from_var(today),
     };
-
-    int set = -1;
-    for (int i = 0; i < array_len(mutually_exclusive); i++) {
-        if (mutually_exclusive[i]->was_set) {
-            if (set != -1) {
-                log_error("options '-%.*s' and '-%.*s' are mutually exclusive",
-                        SArg(mutually_exclusive[set]->name), SArg(mutually_exclusive[i]->name));
-                goto end;
-            }
-            set = i;
-        }
-    }
+    if (!check_mutually_exclusive(mutually_exclusive, array_len(mutually_exclusive), NULL)) goto end;
 
     if (clic_help_was_set(&cli)) {
         result = true;
@@ -1035,38 +1129,27 @@ bool command_edit(Command *self, Str program_name, int argc, char **argv, sqlite
     bool result = false;
 
     Cli cli = {0};
-    int64_t *id     = cli_add_i64(S("id"),    S("id to edit"), .aliases = str_span(S("i")),  .cli = &cli);
-    Str *price      = cli_add_str(S("price"), S("set price"),  .aliases = str_span(S("p")),  .cli = &cli);
-    Str *tag        = cli_add_str(S("tag"),   S("set tag"),    .cli = &cli);
-    Str *info       = cli_add_str(S("info"),  S("set info"),   .aliases = str_span(S("in")), .cli = &cli);
+    int64_t *id     = cli_i64(S("id"),    S("id to edit"), .aliases = str_span(S("i")),  .cli = &cli);
+    Str *price      = cli_str(S("price"), S("set price"),  .aliases = str_span(S("p")),  .cli = &cli);
+    Str *tag        = cli_str(S("tag"),   S("set tag"),    .cli = &cli);
+    Str *info       = cli_str(S("info"),  S("set info"),   .aliases = str_span(S("in")), .cli = &cli);
 
-    Str *date       = cli_add_str(S("date"),  S("set date (in 'yyyy-mm-dd' or 'today')"),   .aliases = str_span(S("d")),  .cli = &cli);
-    Str *time       = cli_add_str(S("time"),  S("set time (in 'hh[:mm[:ss]][am/pm]' or 'now')"),   .aliases = str_span(S("t")),  .cli = &cli);
+    Str *date       = cli_str(S("date"),  S("set date (in 'yyyy-mm-dd' or 'today')"),   .aliases = str_span(S("d")),  .cli = &cli);
+    Str *time       = cli_str(S("time"),  S("set time (in 'hh[:mm[:ss]][am/pm]' or 'now')"),   .aliases = str_span(S("t")),  .cli = &cli);
 
-    StrList *all    = cli_add_list(S("all"),  S("edit all"),   .aliases = str_span(S("a")),  .cli = &cli);
-    StrList *delete = cli_add_list(S("delete"), S("delete entries"),  .aliases = str_span(S("del")), .cli = &cli);
+    StrList *all    = cli_list(S("all"),  S("edit all"),   .aliases = str_span(S("a")),  .cli = &cli);
+    StrList *delete = cli_list(S("delete"), S("delete entries"),  .aliases = str_span(S("del")), .cli = &cli);
 
-    bool *clear_info = cli_add_bool(S("clear-info"),  S("clear info field"),  .aliases = str_span(S("ci")), .cli = &cli);
+    bool *clear_info = cli_bool(S("clear-info"),  S("clear info field"),  .aliases = str_span(S("ci")), .cli = &cli);
 
     if (!cli_parse_args(argc, argv, .help = self->help, .executable=program_name, .ignore_first=true, .cli = &cli)) return false;
 
-    if (cli_var_was_set(id) && cli_var_was_set(delete)) {
-        log_error("options: '-%.*s' and '-%.*s' are mutually exclusive",
-                SArg(cli_var_name(id)), SArg(cli_var_name(delete)));
-        return false;
-    }
 
-    if (!cli_var_was_set(id) && !cli_var_was_set(delete)) {
-        log_error("either of options: '-%.*s' and '-%.*s' is required",
-                SArg(cli_var_name(id)), SArg(cli_var_name(delete)));
-        return false;
-    }
+    CliArg *mutually_exclusive[] = {
+        cli_arg_from_var(id), cli_arg_from_var(delete)
+    };
 
-    if (cli_var_was_set(info) && cli_var_was_set(clear_info)) {
-        log_error("options: '-%.*s' and '-%.*s' are mutually exclusive",
-                SArg(cli_var_name(info)), SArg(cli_var_name(clear_info)));
-        return false;
-    }
+    if (!check_mutually_exclusive(mutually_exclusive, array_len(mutually_exclusive), NULL)) return false;
 
     Temp tmp = arena_temp();
     sqlite3_stmt *stmt = NULL;
@@ -1132,7 +1215,7 @@ bool command_edit(Command *self, Str program_name, int argc, char **argv, sqlite
 
         if (price->length != 0) {
             sb_push(&sql, S("price = ? "));
-            if (!price_parse(*price, &price_scaled)) {
+            if (!price_parse(*price, &price_scaled, PriceParse_Negate)) {
                 log_error("invalid value for price: '%.*s'", SArg(*price));
             }
             price_index = count++;
@@ -1236,6 +1319,211 @@ end:
 }
 
 
+bool db_balance_for_month(sqlite3 *db, int year, Month month, int64_t *balance) {
+    bool result = false;
+
+    StrBuilder sql = {0};
+    sb_push(&sql, S("select sum(price) from expenses"));
+
+    DateTime current = (DateTime){
+        .year  = (int16_t)year,
+        .month = month,
+        .day   = 1
+    };
+    DateTime start = get_prev_month(current);
+    start.day = last_working_day_of_month(start);
+
+    DateTime end = current;
+    end.day = last_working_day_of_month(current);
+
+    sb_push(&sql, S(" where"));
+    sql_push_datetime_range(&sql, start, end);
+    sb_push(&sql, ";");
+
+    Str sql_str = sb_to_str(&sql);
+    sqlite3_stmt *stmt;
+    if (sqlite3_prepare_v2(db, sql_str.data, sql_str.length, &stmt, NULL)) goto end;
+
+    int ret;
+    for (ret = sqlite3_step(stmt); ret == SQLITE_ROW; ret = sqlite3_step(stmt)) {
+        *balance = sqlite3_column_int(stmt, 0);
+    }
+    if (ret != SQLITE_DONE) goto end;
+
+    result = true;
+end:
+    sqlite3_finalize(stmt);
+    return result;
+}
+
+
+bool command_fund_create(Command *self, Str program_name, int argc, char **argv, sqlite3 *db) {
+    bool result = false;
+    Cli cli = {0};
+    if (!cli_parse_args(argc, argv, .help = self->help, .executable=program_name, .ignore_first=true, .cli = &cli)) return false;
+
+    if (cli.pos_args.length < 2) {
+        log_error("expected at least 2 arguments, 'name' and 'amount'");
+        return false;
+    }
+
+    Str name   = strlist_pop(&cli.pos_args);
+    Str amount = strlist_pop(&cli.pos_args);
+    Str info   = strlist_pop(&cli.pos_args);
+
+    int64_t amount_num;
+    if (!price_parse(amount, &amount_num, 0)) {
+        log_error("invalid value for price: '%.*s'", SArg(amount));
+        return false;
+    }
+
+    sqlite3_stmt *stmt;
+    Str sql = S("insert into funds(name, info, amount_default) values(?, ?, ?);");
+    if (sqlite3_prepare_v2(db, sql.data, sql.length, &stmt, NULL)) goto end;
+
+    int count = 1;
+    if (sqlite3_bind_text(stmt, count++, name.data, name.length, SQLITE_STATIC)) goto end;
+    if (sqlite3_bind_text(stmt, count++, info.data, info.length, SQLITE_STATIC)) goto end;
+    if (sqlite3_bind_int(stmt, count++, amount_num)) goto end;
+
+    log_debug("Running: %s", sqlite3_expanded_sql(stmt));
+
+    int ret = sqlite3_step(stmt);
+    while (ret == SQLITE_ROW) {
+        ret = sqlite3_step(stmt);
+    }
+
+    if (ret != SQLITE_DONE) {
+        if (sqlite3_extended_errcode(db) == SQLITE_CONSTRAINT_UNIQUE) {
+            log_error("fund: '%.*s' already exists", SArg(name));
+        }
+        goto end;
+    }
+
+    result = true;
+end:
+    sqlite3_finalize(stmt);
+    return result;
+}
+
+
+bool command_fund_list(Command *self, Str program_name, int argc, char **argv, sqlite3 *db) {
+    Cli cli = {0};
+    bool *utc     = cli_bool(S("utc"), S("display time in UTC"), .cli = &cli);
+
+    if (!cli_parse_args(argc, argv, .help = self->help, .executable=program_name, .ignore_first=true, .cli = &cli)) return false;
+
+    // TODO: print proper output
+    if (!db_run_and_output(db, S("select * from funds;"))) return false;
+    return true;
+}
+
+
+bool command_fund_add(Command *self, Str program_name, int argc, char **argv, sqlite3 *db) {
+    bool result = false;
+
+    Temp tmp = arena_temp();
+    sqlite3_stmt *stmt = NULL;
+
+    Cli cli = {0};
+    Str *month = cli_str(S("month"), S("add to fund from balance of month (in yyyy-mm) [default: current]"),
+                                .aliases = str_span(S("m")), .cli = &cli);
+    if (!cli_parse_args(argc, argv, .help = self->help, .executable=program_name, .ignore_first=true, .cli = &cli)) goto end;
+
+
+    if (cli.pos_args.length < 1) {
+        log_error("expected at least 1 argument, 'name'");
+        return false;
+    }
+
+    Str name = strlist_pop(&cli.pos_args);
+    if (!db_field_by_name(db, name, DBField_Id, NULL)) {
+        log_error("no such fund: '%.*s'", SArg(name));
+        return false;
+    }
+
+    // parse amount if provided, otherwise use 0
+    int64_t amount = 0;
+    if (cli.pos_args.length > 0) {
+        Str amount_str = strlist_pop(&cli.pos_args);
+        if (!price_parse(amount_str, &amount, 0)) {
+            log_error("invalid value for price: '%.*s'", SArg(amount_str));
+            goto end;
+        }
+    }
+
+    DateTime datetime = {0};
+    if (month->length != 0) {
+        StrCut cut = str_cut(*month, S("-"));
+        if (!cut.found) {
+            log_error("Invalid date format: '%.*s', must be in yyyy-mm", SArg(*month));
+            goto end;
+        }
+
+        datetime = (DateTime){
+            .year  = (int16_t)i64_from_str(cut.head),
+            .month = (int16_t)i64_from_str(cut.tail),
+            .day   = 1,
+        };
+
+        if (!date_is_valid(datetime)) {
+            log_error("Invalid date format: '%.*s', must be in yyyy-mm", SArg(*month));
+            goto end;
+        }
+    } else {
+        datetime = datetime_now(DateTime_Local);
+    }
+
+    // use default amount if no amount (or 0) was provided
+    if (amount == 0) {
+        if (!db_field_by_name(db, name, DBField_Fund_Amount_Default, &amount)) goto end;
+    }
+
+    int64_t balance = 0;
+    if (!db_balance_for_month(db, datetime.year, datetime.month, &balance)) goto end;
+
+    if (balance < amount) {
+        log_error("balance for month, %d-%d: %.2f, is lower than amount specified: %.2f",
+                datetime.year, datetime.month, balance / 100.0, amount / 100.0);
+        goto end;
+    }
+
+    StrBuilder sql = {.arena=tmp.arena};
+    sb_push(&sql, S("update funds set amount_total = amount_total + ?"));
+
+    sb_push(&sql, S(" where name = ?"));
+    sb_push(&sql, ";");
+
+
+    Str sql_str = sb_to_str(&sql);
+    if (sqlite3_prepare_v2(db, sql_str.data, sql_str.length, &stmt, NULL)) goto end;
+    if (sqlite3_bind_int64(stmt, 1, amount)) goto end;
+    if (sqlite3_bind_text(stmt, 2, name.data, name.length, SQLITE_STATIC)) goto end;
+
+    log_debug("Running: %s", sqlite3_expanded_sql(stmt));
+    if (sqlite3_step(stmt) != SQLITE_DONE) goto end;
+
+
+    // insert into expenses table too
+    sb_pushf(&sql, "insert into expenses(price, tag, info, datetime)"
+                    " values (?, 'fund-add', 'added to fund: %.*s', ?);", SArg(name));
+    sql_str = sb_to_str(&sql);
+    if (sqlite3_prepare_v2(db, sql_str.data, sql_str.length, &stmt, NULL)) goto end;
+    if (sqlite3_bind_int64(stmt, 1, -amount)) goto end;
+
+    Str datetime_iso = datetime_to_iso(tmp.arena, datetime);
+    if (sqlite3_bind_text(stmt, 2, datetime_iso.data, datetime_iso.length, SQLITE_STATIC)) goto end;
+
+    log_debug("Running: %s", sqlite3_expanded_sql(stmt));
+    if (sqlite3_step(stmt) != SQLITE_DONE) goto end;
+
+    log_info("Added %.2f to fund: '%.*s'", amount/100.0, SArg(name));
+
+end:
+    sqlite3_finalize(stmt);
+    arena_temp_release(tmp);
+    return result;
+}
 
 
 bool command_sql(Command *self, Str program_name, int argc, char **argv, sqlite3 *db) {
@@ -1365,7 +1653,7 @@ bool command_export(Command *self, Str program_name, int argc, char **argv, sqli
     bool result = true;
 
     Cli cli = {0};
-    Str *output = cli_add_str(S("output"), S("output file"), .value=S("out.csv"), .aliases = str_span(S("o")), .cli = &cli);
+    Str *output = cli_str(S("output"), S("output file"), .value=S("out.csv"), .aliases = str_span(S("o")), .cli = &cli);
     if (!cli_parse_args(argc, argv, .help = self->help, .executable=program_name, .ignore_first=true, .cli = &cli)) return false;
 
     Temp tmp = arena_temp();
@@ -1393,11 +1681,12 @@ bool command_export(Command *self, Str program_name, int argc, char **argv, sqli
 
 
 bool command_stat(Command *self, Str program_name, int argc, char **argv, sqlite3 *db) {
+    // TODO: add an option to show all the dates a particular fund was added to
     bool result = false;
 
     Cli cli = {0};
-    bool *per_day = cli_add_bool(S("per-day"), S("calculate expenses by day"), .aliases = str_span(S("pd")), .cli = &cli);
-    bool *per_tag = cli_add_bool(S("per-tag"), S("calculate expenses by tag"), .aliases = str_span(S("pt")), .cli = &cli);
+    bool *per_day = cli_bool(S("per-day"), S("calculate expenses by day"), .aliases = str_span(S("pd")), .cli = &cli);
+    bool *per_tag = cli_bool(S("per-tag"), S("calculate expenses by tag"), .aliases = str_span(S("pt")), .cli = &cli);
     if (!cli_parse_args(argc, argv, .help = self->help, .executable=program_name, .ignore_first=true, .cli = &cli)) return false;
 
     if (*per_day) {
@@ -1420,11 +1709,11 @@ bool command_version(Command *self, Str program_name, int argc, char **argv, sql
     unused(db);
 
     Cli cli = {0};
-    bool *long_hash = cli_add_bool(S("long"), S("output long git commit hash instead"), .aliases = str_span(S("l")), .cli = &cli);
-    bool *only_hash = cli_add_bool(S("hash"), S("output only git commit hash"), .aliases = str_span(S("H")), .cli = &cli);
+    bool *long_hash = cli_bool(S("long"), S("output long git commit hash instead"), .aliases = str_span(S("l")), .cli = &cli);
+    bool *only_hash = cli_bool(S("hash"), S("output only git commit hash"), .aliases = str_span(S("H")), .cli = &cli);
     if (!cli_parse_args(argc, argv, .help = self->help, .executable=program_name, .ignore_first=true, .cli = &cli)) return false;
 
-    Str hash = S(STR(NEKKI_GIT_COMMIT_HASH));
+    Str hash = S(stringify(NEKKI_GIT_COMMIT_HASH));
 
     if (!*long_hash) hash = str_take(hash, 7);
     if (!*only_hash) fprintf(stdout, "git commit hash: ");
@@ -1501,6 +1790,24 @@ int main(int argc, char **argv) {
             .help    = S("search for text in fields"),
             .aliases = str_span(S("se"), S("s")),
             .func    = command_search
+        },
+        {
+            .name    = S("fund-create"),
+            .help    = S("create funds"),
+            .aliases = str_span(S("fc")),
+            .func    = command_fund_create,
+        },
+        {
+            .name    = S("fund-list"),
+            .help    = S("list funds"),
+            .aliases = str_span(S("fund-ls"), S("fls"), S("fl")),
+            .func    = command_fund_list,
+        },
+        {
+            .name    = S("fund-add"),
+            .help    = S("add to fund"),
+            .aliases = str_span(S("fa")),
+            .func    = command_fund_add,
         },
         {
             .name    = S("stats"),
