@@ -15,6 +15,9 @@
 // TODO: add a `fund edit` subcommand similar to the `edit` subcommand
 // TODO: it might be easier to make a general editing feature that is used by both the edit subcommands
 // that act on different tables
+// TODO: add a feature to subtract from funds too
+
+// TODO: import/export dont support funds table as well as datetime_transaction field
 
 
 #include <stdbool.h>
@@ -479,7 +482,8 @@ typedef enum {
     DBField_Price,
     DBField_Tag,
     DBField_Info,
-    DBField_Datetime,
+    DBField_Datetime_Add,
+    DBField_Datetime_Tx,
 
     // Funds fields
     DBField_Fund_Amount_Default,
@@ -489,11 +493,12 @@ typedef enum {
 
 const char *db_field_names[] = {
     // Expenses fields
-    [DBField_Id]       = "id",
-    [DBField_Price]    = "price",
-    [DBField_Tag]      = "tag",
-    [DBField_Info]     = "info",
-    [DBField_Datetime] = "datetime",
+    [DBField_Id]           = "id",
+    [DBField_Price]        = "price",
+    [DBField_Tag]          = "tag",
+    [DBField_Info]         = "info",
+    [DBField_Datetime_Add] = "datetime_added",
+    [DBField_Datetime_Tx]  = "datetime_transaction",
 
 
     // Funds fields
@@ -513,15 +518,16 @@ bool db_init(Str db_name, sqlite3 **db) {
 
     static_assert(array_len(db_field_names) == DBField_Count, "the number of database fields have changed");
     Str expenses_table = strf(t.arena,
-        "create table if not exists expenses( \
-        %s integer primary key not null,      \
-        %s integer not null,                  \
-        %s varchar not null,                  \
-        %s varchar,                           \
+        "create table if not exists expenses(  \
+        %s integer primary key not null,       \
+        %s integer not null,                   \
+        %s varchar not null,                   \
+        %s varchar,                            \
+        %s datetime default current_timestamp, \
         %s datetime default current_timestamp);",
         db_field_names[DBField_Id], db_field_names[DBField_Price],
         db_field_names[DBField_Tag], db_field_names[DBField_Info],
-        db_field_names[DBField_Datetime]);
+        db_field_names[DBField_Datetime_Add], db_field_names[DBField_Datetime_Tx]);
 
     char *error_msg;
 
@@ -619,7 +625,8 @@ bool db_field_by_name(sqlite3 *db, Str name, DBField field, void *value) {
             *(Str *)(value) = str_from_cstr(cstr);
         } break;
 
-        case DBField_Datetime: {
+        case DBField_Datetime_Add:
+        case DBField_Datetime_Tx: {
             DateTime *datetime = value;
 
             const char *cstr = (const char *)sqlite3_column_text(stmt, 0);
@@ -676,7 +683,8 @@ bool db_field_by_id(sqlite3 *db, int64_t id, DBField field, void *value) {
             *(Str *)(value) = str_from_cstr(cstr);
         } break;
 
-        case DBField_Datetime: {
+        case DBField_Datetime_Add:
+        case DBField_Datetime_Tx: {
             DateTime *datetime = value;
 
             const char *cstr = (const char *)sqlite3_column_text(stmt, 0);
@@ -767,23 +775,24 @@ typedef enum {
 } PriceParseFlags;
 
 bool price_parse(Str price, int64_t *price_i64, PriceParseFlags flags) {
-    Temp tmp = arena_temp();
+    StrCut cut = str_cut(price, S("."));
+    int64_t price_whole = 0;
+    int64_t price_frac = 0;
 
-    char *price_cstr = str_to_cstr(tmp.arena, price);
-    char *endptr;
-    int64_t price_int = strtoll(price_cstr, &endptr, 10);
-    int64_t price_fract = 0;
-    if (endptr != price_cstr + price.length) {
-        if (*endptr != '.') {
-            return false;
-        }
-        price_fract = strtoll(endptr + 1, &endptr, 10);
-        if (endptr != price_cstr + price.length) {
-            return false;
+    if (!i64_from_str_ex(cut.head, &price_whole)) return false;
+    if (cut.found && cut.tail.length != 0) {
+        Str fract_part = cut.tail;
+
+        for (size_t i = 0; i < 2; i++, str_advance(&fract_part, 1)) {
+            int digit = 0;
+            if (fract_part.length != 0 && between(fract_part.data[0], '0', '9')) {
+                digit = fract_part.data[0] - '0';
+            }
+            price_frac = price_frac*10 + digit;
         }
     }
 
-    *price_i64 = price_int * 100 + price_fract;
+    *price_i64 = price_whole * 100 + price_frac;
 
     // treat no sign as a negative value
     if (flags & PriceParse_Negate) {
@@ -791,8 +800,6 @@ bool price_parse(Str price, int64_t *price_i64, PriceParseFlags flags) {
             *price_i64 = -*price_i64;
         }
     }
-
-    arena_temp_release(tmp);
     return true;
 }
 
@@ -836,17 +843,21 @@ bool command_add(Command *self, Str program_name, int argc, char **argv, sqlite3
     if (args.length > 0) args.length -= 1;  // pop off the last space
     Str info = sb_to_str(&args, .no_reset=true);
 
+    DateTime datetime = datetime_now(DateTime_Local);
+
+    Str date_added_iso = {0};
+    if (!parse_to_iso_with_default(tmp.arena, *date, *time, datetime, &date_added_iso)) goto end;
+
+    Str date_transaction_iso = date_added_iso;
     if (*defer) {
-        todof("implement -defer");
+        datetime = get_next_month(datetime);
+        mem_clear_array(datetime.time, 3);
+        if (!parse_to_iso_with_default(tmp.arena, *date, *time, datetime, &date_transaction_iso)) goto end;
     }
 
-    Str date_iso = {0};
-    DateTime now = datetime_now(DateTime_Local);
-    if (!parse_to_iso_with_default(tmp.arena, *date, *time, now, &date_iso)) goto end;
-
-    Str sql = S("insert into expenses(price, tag, info, datetime) values(?, ?, ?, ?);");
+    Str sql = S("insert into expenses(price, tag, info, datetime_added, datetime_transaction) values(?, ?, ?, ?, ?);");
     // TODO: fix the TODO above db_prepare_and_run to not have to do this stupid shit
-    StrSpan to_bind = str_span(strf(tmp.arena, "%lld", price), tag, info, date_iso);
+    StrSpan to_bind = str_span(strf(tmp.arena, "%lld", price), tag, info, date_added_iso, date_transaction_iso);
     result = db_prepare_and_run(db, sql, to_bind);
     log_debug("Inserted: %.*s, %.*s, '%.*s'", SArg(price_str), SArg(tag), SArg(info));
 
@@ -866,16 +877,16 @@ void sql_push_datetime(StrBuilder *sql, DateTime datetime) {
 
 
 // NOTE: this is an exclusive range: `[start, end)`
-void sql_push_datetime_range(StrBuilder *sql, DateTime start, DateTime end) {
-    sb_push(sql, " datetime >= ");
+void sql_push_datetime_range(StrBuilder *sql, DBField datetime_field, DateTime start, DateTime end) {
+    sb_pushf(sql, " %s >= ", db_field_names[datetime_field]);
     sql_push_datetime(sql, datetime_to_utc(start));
-    sb_push(sql, " and datetime < ");
+    sb_pushf(sql, " and %s < ", db_field_names[datetime_field]);
     sql_push_datetime(sql, datetime_to_utc(end));
 }
 
 
 void print_expenses(sqlite3_stmt *stmt, bool display_time_in_utc) {
-    assert(sqlite3_data_count(stmt) == 5);
+    assert(sqlite3_data_count(stmt) == 6);
 
     printf("[%s]\t", sqlite3_column_text(stmt, 0));
 
@@ -909,10 +920,10 @@ void print_expenses(sqlite3_stmt *stmt, bool display_time_in_utc) {
 
 
 // NOTE: returns the total number of parameters to be bound
-int sql_push_filters(StrBuilder *sql, bool all, StrList tags, DateTime start, DateTime end) {
+int sql_push_filters(StrBuilder *sql, bool all, StrList tags, DBField datetime_field, DateTime start, DateTime end) {
     if (!all || tags.length != 0) sb_push(sql, S(" where"));
 
-    if (!all) sql_push_datetime_range(sql, start, end);
+    if (!all) sql_push_datetime_range(sql, datetime_field, start, end);
 
     if (tags.length != 0) {
         if (!all) sb_push(sql, S(" and"));
@@ -958,11 +969,11 @@ bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite
     Str *month = cli_str(S("month"), S("list expenses for month (in yyyy-mm)"), .aliases = str_span(S("m")), .cli = &cli);
     Str *day   = cli_str(S("day"), S("list expenses for day (in yyyy-mm-dd)"), .aliases = str_span(S("d")), .cli = &cli);
 
-    StrSpan sort_fields = str_span(S("insert"), S("insertion"), S("price"), S("tag"), S("info"), S("date"), S("datetime"));
-    Str sort_fields_help = S("insert[ion]/price/tag/info/date[time]");
+    StrSpan sort_fields = str_span(S("insert"), S("insertion"), S("price"), S("tag"), S("info"), S("date"));
+    Str sort_fields_help = S("insert[ion]/price/tag/info/date");
 
     Str *sort  = cli_str(S("sort"), strf(tmp.arena, "sort by: %.*s", SArg(sort_fields_help)),
-                             .value=S("datetime"), .aliases = str_span(S("s")), .cli = &cli);
+                             .value=S("date"), .aliases = str_span(S("s")), .cli = &cli);
     bool *desc  = cli_bool(S("desc"), S("sort in descending order"), .cli = &cli);
     bool *all   = cli_bool(S("all"), S("list out all entries"), .aliases = str_span(S("a")), .cli = &cli);
     bool *utc   = cli_bool(S("utc"), S("display time in UTC"), .cli = &cli);
@@ -980,7 +991,7 @@ bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite
 
         // Converting user facing names to DB fields
         if (str_eq(*sort, S("date"))) {
-            *sort = S("datetime");
+            *sort = S("datetime_added");
         } else if (str_eq(*sort, S("insert")) || str_eq(*sort, S("insertion")))  {
             *sort = S("id");
         }
@@ -1063,7 +1074,7 @@ bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite
     double net_balance = 0;
     {
         sb_push(&sql, S("select sum(price) from expenses"));
-        int params = sql_push_filters(&sql, *all, *tag, range_start, range_end);
+        int params = sql_push_filters(&sql, *all, *tag, DBField_Datetime_Tx, range_start, range_end);
         sb_push(&sql, ";");
 
         Str sql_str = sb_to_str(&sql);
@@ -1088,7 +1099,7 @@ bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite
 
     if (!*net) {
         sb_push(&sql, S("select * from expenses"));
-        int params = sql_push_filters(&sql, *all, *tag, range_start, range_end);
+        int params = sql_push_filters(&sql, *all, *tag, DBField_Datetime_Add, range_start, range_end);
         sb_pushf(&sql, " order by %.*s", SArg(*sort));
         if (*desc) sb_push(&sql, S(" desc"));
 
@@ -1236,13 +1247,13 @@ bool command_edit(Command *self, Str program_name, int argc, char **argv, sqlite
 
         if (date->length != 0 || time->length != 0) {
             DateTime datetime;
-            assertf(db_field_by_id(db, *id, DBField_Datetime, &datetime), "id has already been validated so this cant fail");
+            assertf(db_field_by_id(db, *id, DBField_Datetime_Add, &datetime), "id has already been validated so this cant fail");
             datetime = datetime_to_local(datetime);
 
             if (!parse_to_iso_with_default(tmp.arena, *date, *time, datetime, &datetime_iso)) goto end;
 
             if (count > 1) sb_push(&sql, ",");
-            sb_push(&sql, S("datetime = ? "));
+            sb_push(&sql, S("datetime_added = ? "));
             date_index = count++;
         }
 
@@ -1337,7 +1348,7 @@ bool db_balance_for_month(sqlite3 *db, int year, Month month, int64_t *balance) 
     end.day = last_working_day_of_month(current);
 
     sb_push(&sql, S(" where"));
-    sql_push_datetime_range(&sql, start, end);
+    sql_push_datetime_range(&sql, DBField_Datetime_Tx, start, end);
     sb_push(&sql, ";");
 
     Str sql_str = sb_to_str(&sql);
@@ -1505,7 +1516,7 @@ bool command_fund_add(Command *self, Str program_name, int argc, char **argv, sq
 
 
     // insert into expenses table too
-    sb_pushf(&sql, "insert into expenses(price, tag, info, datetime)"
+    sb_pushf(&sql, "insert into expenses(price, tag, info, datetime_added)"
                     " values (?, 'fund-add', 'added to fund: %.*s', ?);", SArg(name));
     sql_str = sb_to_str(&sql);
     if (sqlite3_prepare_v2(db, sql_str.data, sql_str.length, &stmt, NULL)) goto end;
@@ -1557,7 +1568,7 @@ bool command_import(Command *self, Str program_name, int argc, char **argv, sqli
     Str to_import = str_from_file(tmp.arena, cli.pos_args.head->string);
 
     sqlite3_stmt *stmt;
-    Str sql = S("insert into expenses(price, tag, info, datetime) values(?, ?, ?, ?);");
+    Str sql = S("insert into expenses(price, tag, info, datetime_added) values(?, ?, ?, ?);");
     if (sqlite3_prepare_v2(db, sql.data, sql.length, &stmt, NULL)) goto end;
 
     // TODO: print proper error messages
@@ -1690,7 +1701,7 @@ bool command_stat(Command *self, Str program_name, int argc, char **argv, sqlite
     if (!cli_parse_args(argc, argv, .help = self->help, .executable=program_name, .ignore_first=true, .cli = &cli)) return false;
 
     if (*per_day) {
-        Str sql = S("select substr(datetime, 1, 10) as day, sum(price)/100.0 as total from expenses group by substr(datetime, 1, 10)");
+        Str sql = S("select substr(datetime_added, 1, 10) as day, sum(price)/100.0 as total from expenses group by substr(datetime_added, 1, 10)");
         result = db_run_and_output(db, sql);
     } else if (*per_tag) {
         Str sql = S("select tag, sum(price)/100.0 as total from expenses group by tag");

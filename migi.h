@@ -1743,9 +1743,9 @@ static Str str__format(Arena *arena, const char *fmt, va_list args);
 
 
 // Parse i64 from string
-bool i64_from_str_ex(Str string, int64_t *result);
+static bool i64_from_str_ex(Str string, int64_t *result);
 // Convenience function that returns 0 on parse error
-int64_t i64_from_str(Str string);
+static int64_t i64_from_str(Str string);
 
 
 
@@ -2193,7 +2193,7 @@ migi_printf_format(2, 3) static Str strf(Arena *arena, const char *fmt, ...) {
 }
 
 
-bool i64_from_str_ex(Str string, int64_t *result) {
+static bool i64_from_str_ex(Str string, int64_t *result) {
     int64_t num = 0;
     bool negative = false;
     if (str_starts_with(string, S("-"))) {
@@ -2214,7 +2214,7 @@ bool i64_from_str_ex(Str string, int64_t *result) {
 }
 
 
-int64_t i64_from_str(Str string) {
+static int64_t i64_from_str(Str string) {
     int64_t result = 0;
     i64_from_str_ex(string, &result);
     return result;

@@ -231,14 +231,14 @@ bool rename_old_executable(Arena *arena, Str exe_path) {
 int main(int argc, char **argv) {
     Arena *arena = arena_init();
 
-    bool *run           = cli_add_bool(S("run"),        S("run the program after compiling"),               .aliases=str_span(S("r")));
-    bool *run_old       = cli_add_bool(S("run-old"),    S("run the old executable without compiling"),      .aliases=str_span(S("ro")));
-    bool *dry_run       = cli_add_bool(S("dry-run"),    S("only print the compiler invocation"),            .aliases=str_span(S("dr")));
-    Str  *output        = cli_add_str (S("output"),     S("path to output executable"),                     .aliases=str_span(S("o")));
-    bool *optimize      = cli_add_bool(S("optimize"),   S("enable optimizations"),                          .aliases=str_span(S("O")));
-    bool *debug         = cli_add_bool(S("debug"),      S("debug program in gf2"),                          .aliases=str_span(S("d")));
-    bool *sanitizers    = cli_add_bool(S("sanitizers"), S("add sanitizers"),  .value=true, .takes_arg=true, .aliases=str_span(S("s")));
-    bool *help          = cli_add_bool(S("help"),       S("show this help message"),                        .aliases=str_span(S("h")));
+    bool *run           = cli_bool(S("run"),        S("run the program after compiling"),               .aliases=str_span(S("r")));
+    bool *run_old       = cli_bool(S("run-old"),    S("run the old executable without compiling"),      .aliases=str_span(S("ro")));
+    bool *dry_run       = cli_bool(S("dry-run"),    S("only print the compiler invocation"),            .aliases=str_span(S("dr")));
+    Str  *output        = cli_str (S("output"),     S("path to output executable"),                     .aliases=str_span(S("o")));
+    bool *optimize      = cli_bool(S("optimize"),   S("enable optimizations"),                          .aliases=str_span(S("O")));
+    bool *debug         = cli_bool(S("debug"),      S("debug program in gf2"),                          .aliases=str_span(S("d")));
+    bool *sanitizers    = cli_bool(S("sanitizers"), S("add sanitizers"),  .value=true, .takes_arg=true, .aliases=str_span(S("s")));
+    bool *help          = cli_bool(S("help"),       S("show this help message"),                        .aliases=str_span(S("h")));
 
     if (!cli_parse_args(argc, argv, .help=S("Build and Run C Files"))) return 1;
 
@@ -279,6 +279,8 @@ int main(int argc, char **argv) {
     Str executable_path = output->length != 0
         ? *output
         : filename_to_output_path(arena, filename, BUILD_FOLDER);
+
+    if (executable_path.length == 0) return 1;
 
 #if OS_WINDOWS
     // This needs to be done here on windows since the program
