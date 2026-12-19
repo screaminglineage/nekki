@@ -19,6 +19,9 @@
 
 // TODO: import/export dont support funds table as well as datetime_transaction field
 
+// TODO: add a flag to subcommand 'list' which adds up the deferred prices too
+// Also add a similar flag which includes deferred prices in next month's list
+
 
 #include <stdbool.h>
 #include <stddef.h>
@@ -121,6 +124,22 @@ typedef enum {
 } Month;
 
 
+const char *month_names_short[] = {
+    [Month_Jan] = "jan",
+    [Month_Feb] = "feb",
+    [Month_Mar] = "mar",
+    [Month_Apr] = "apr",
+    [Month_May] = "may",
+    [Month_Jun] = "jun",
+    [Month_Jul] = "jul",
+    [Month_Aug] = "aug",
+    [Month_Sep] = "sep",
+    [Month_Oct] = "oct",
+    [Month_Nov] = "nov",
+    [Month_Dec] = "dec",
+};
+
+
 int16_t days_of_month(int year, Month month) {
     bool is_leap = ((year % 100 != 0) && (year % 4 == 0)) || (year % 400 == 0);
 
@@ -174,14 +193,16 @@ bool datetime_is_valid(DateTime datetime) {
 
 // NOTE: parses 'yyyy-mm-dd'
 bool date_from_str(Str date_str, DateTime *datetime) {
-    mem_clear_array(datetime->date, array_len(datetime->date));
+    int count = 3;
+    strcut_foreach_opt(date_str, S("-"), Cut_Reverse, cut) {
+        if (count == 0) return false;
+        int64_t num;
+        if (!i64_from_str_ex(cut.split, &num)) return false;
 
-    int count = 0;
-    strcut_foreach(date_str, S("-"), date_cut) {
-        if (count == 3) return false;
-        datetime->date[count++] = (int16_t)i64_from_str(date_cut.split);
+        datetime->date[--count] = (int16_t)num;
     }
-    return (count == 3) && date_is_valid(*datetime);
+
+    return date_is_valid(*datetime);
 }
 
 
@@ -201,10 +222,10 @@ bool time_from_str(Str time_str, DateTime *datetime) {
 
 
     int count = 0;
-    strcut_foreach(time_str, S(":"), time_cut) {
+    strcut_foreach(time_str, S(":"), cut) {
         if (count == 3) return false;
         int64_t num;
-        if (!i64_from_str_ex(time_cut.split, &num)) return false;
+        if (!i64_from_str_ex(cut.split, &num)) return false;
         datetime->time[count++] = (int16_t)num;
     }
 
@@ -431,35 +452,49 @@ Str datetime_to_iso(Arena *arena, DateTime datetime_local) {
 // `date` and `time` may be empty strings, in which case, the values from `datetime_default` will be used
 bool parse_to_iso_with_default(Arena *arena, Str date, Str time, DateTime datetime_default, Str *iso_date) {
     if (date.length != 0) {
-        if (str_eq(date, S("today"))) {
-            DateTime now = datetime_now(DateTime_Local);
-            datetime_default.year  = now.year;
-            datetime_default.month = now.month;
-            datetime_default.day   = now.day;
-        } else {
-            if (!date_from_str(date, &datetime_default)) {
-                log_error("invalid date format: '%.*s', must be in 'yyyy-mm-dd' or 'today'", SArg(date));
-                return false;
-            }
+        if (!date_from_str(date, &datetime_default)) {
+            log_error("invalid date format: '%.*s', must be in '[yyyy-[mm-]]dd'", SArg(date));
+            return false;
         }
     }
 
     if (time.length != 0) {
-        if (str_eq(time, S("now"))) {
-            DateTime now = datetime_now(DateTime_Local);
-            datetime_default.hour = now.hour;
-            datetime_default.min  = now.min;
-            datetime_default.sec  = now.sec;
-        } else {
-            if (!time_from_str(time, &datetime_default)) {
-                log_error("invalid time format: '%.*s', must be in 'hh[:mm[:ss]][am/pm]' or 'now'", SArg(time));
-                return false;
-            }
+        if (!time_from_str(time, &datetime_default)) {
+            log_error("invalid time format: '%.*s', must be in 'hh[:mm[:ss]][am/pm]'", SArg(time));
+            return false;
         }
     }
 
     *iso_date = datetime_to_iso(arena, datetime_default);
     return iso_date->length != 0;
+}
+
+
+// Doesnt overwrite the values of `fallback`, so it can be used to set default values
+bool parse_month(Str month, DateTime *fallback) {
+    StrCut cut = str_cut(month, S("-"));
+
+    if (cut.found) {
+        fallback->year  = (int16_t)i64_from_str(cut.head);
+        fallback->month = (int16_t)i64_from_str(cut.tail);
+        return date_is_valid(*fallback);
+    }
+
+    // Check for month number
+    int64_t num;
+    if (i64_from_str_ex(month, &num) && between(num, 1, 12)) {
+        fallback->month = (int16_t)num;
+        return true;
+    }
+
+    // Check for month name
+    for (int i = Month_Jan; i <= Month_Dec; i++) {
+        if (str_eq_cstr(month, month_names_short[i], 0)) {
+            fallback->month = (int16_t)i;
+            return true;
+        }
+    }
+    return false;
 }
 
 
@@ -843,16 +878,16 @@ bool command_add(Command *self, Str program_name, int argc, char **argv, sqlite3
     if (args.length > 0) args.length -= 1;  // pop off the last space
     Str info = sb_to_str(&args, .no_reset=true);
 
-    DateTime datetime = datetime_now(DateTime_Local);
+    DateTime fallback = datetime_now(DateTime_Local);
 
     Str date_added_iso = {0};
-    if (!parse_to_iso_with_default(tmp.arena, *date, *time, datetime, &date_added_iso)) goto end;
+    if (!parse_to_iso_with_default(tmp.arena, *date, *time, fallback, &date_added_iso)) goto end;
 
     Str date_transaction_iso = date_added_iso;
     if (*defer) {
-        datetime = get_next_month(datetime);
-        mem_clear_array(datetime.time, 3);
-        if (!parse_to_iso_with_default(tmp.arena, *date, *time, datetime, &date_transaction_iso)) goto end;
+        fallback = get_next_month(fallback);
+        mem_clear_array(fallback.time, 3);
+        if (!parse_to_iso_with_default(tmp.arena, *date, *time, fallback, &date_transaction_iso)) goto end;
     }
 
     Str sql = S("insert into expenses(price, tag, info, datetime_added, datetime_transaction) values(?, ?, ?, ?, ?);");
@@ -1010,6 +1045,9 @@ bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite
         goto end;
     }
 
+    // TODO: clean up the logic a bit here
+    // For example, the else branch of checking whether if its the last_working_day_current_month
+    // is the same as in the case when a -month flag is provided down below
     DateTime now = datetime_now(DateTime_Local);
     mem_clear_array(now.time, array_len(now.time));
 
@@ -1017,7 +1055,7 @@ bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite
 
     DateTime range_start, range_end;
     if (now.day == last_working_day_current_month) {
-        range_start = now;
+        range_start   = now;
         range_end     = get_next_month(now);
         range_end.day = last_working_day_of_month(range_end);
 
@@ -1034,17 +1072,11 @@ bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite
         DateTime datetime = {0};
 
         if (month->length != 0) {
-            StrCut cut = str_cut(*month, S("-"));
-            if (!cut.found) {
-                log_error("Invalid date format: '%.*s', must be in yyyy-mm", SArg(*month));
-                goto end;
-            }
-            datetime.year  = (int16_t)i64_from_str(cut.head);
-            datetime.month = (int16_t)i64_from_str(cut.tail);
-            datetime.day   = 1;
+            datetime = now;
+            datetime.day      = 1;
 
-            if (!date_is_valid(datetime)) {
-                log_error("Invalid date format: '%.*s', must be in yyyy-mm", SArg(*month));
+            if (!parse_month(*month, &datetime)) {
+                log_error("Invalid date format: '%.*s', must be a short month name or [yyyy-]mm", SArg(*month));
                 goto end;
             }
 
@@ -1056,7 +1088,7 @@ bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite
 
         } else if (day->length != 0) {
             if (!date_from_str(*day, &datetime)) {
-                log_error("Invalid date format: '%.*s', must be in yyyy-mm-dd", SArg(*day));
+                log_error("Invalid date format: '%.*s', must be in [yyyy-[mm-]]dd", SArg(*day));
                 goto end;
             }
             range_start = datetime;
@@ -1145,8 +1177,8 @@ bool command_edit(Command *self, Str program_name, int argc, char **argv, sqlite
     Str *tag        = cli_str(S("tag"),   S("set tag"),    .cli = &cli);
     Str *info       = cli_str(S("info"),  S("set info"),   .aliases = str_span(S("in")), .cli = &cli);
 
-    Str *date       = cli_str(S("date"),  S("set date (in 'yyyy-mm-dd' or 'today')"),   .aliases = str_span(S("d")),  .cli = &cli);
-    Str *time       = cli_str(S("time"),  S("set time (in 'hh[:mm[:ss]][am/pm]' or 'now')"),   .aliases = str_span(S("t")),  .cli = &cli);
+    Str *date       = cli_str(S("date"),  S("set date (in '[yyyy-[mm-]]dd')"),   .aliases = str_span(S("d")),  .cli = &cli);
+    Str *time       = cli_str(S("time"),  S("set time (in 'hh[:mm[:ss]][am/pm]')"),   .aliases = str_span(S("t")),  .cli = &cli);
 
     StrList *all    = cli_list(S("all"),  S("edit all"),   .aliases = str_span(S("a")),  .cli = &cli);
     StrList *delete = cli_list(S("delete"), S("delete entries"),  .aliases = str_span(S("del")), .cli = &cli);
@@ -1246,11 +1278,14 @@ bool command_edit(Command *self, Str program_name, int argc, char **argv, sqlite
 
 
         if (date->length != 0 || time->length != 0) {
-            DateTime datetime;
-            assertf(db_field_by_id(db, *id, DBField_Datetime_Add, &datetime), "id has already been validated so this cant fail");
-            datetime = datetime_to_local(datetime);
+            DateTime fallback;
+            assertf(db_field_by_id(db, *id, DBField_Datetime_Add, &fallback), "id has already been validated so this cant fail");
+            fallback = datetime_to_local(fallback);
 
-            if (!parse_to_iso_with_default(tmp.arena, *date, *time, datetime, &datetime_iso)) goto end;
+            // Sets the date to today, so that partial date edits work as expected
+            DateTime now = datetime_now(DateTime_Local);
+            memcpy(fallback.date, now.date, array_len(fallback.date));
+            if (!parse_to_iso_with_default(tmp.arena, *date, *time, fallback, &datetime_iso)) goto end;
 
             if (count > 1) sb_push(&sql, ",");
             sb_push(&sql, S("datetime_added = ? "));
@@ -1463,26 +1498,13 @@ bool command_fund_add(Command *self, Str program_name, int argc, char **argv, sq
         }
     }
 
-    DateTime datetime = {0};
+    DateTime datetime = datetime_now(DateTime_Local);
     if (month->length != 0) {
-        StrCut cut = str_cut(*month, S("-"));
-        if (!cut.found) {
-            log_error("Invalid date format: '%.*s', must be in yyyy-mm", SArg(*month));
+        datetime.day = 1;
+        if (!parse_month(*month, &datetime)) {
+            log_error("Invalid date format: '%.*s', must be a short month name or [yyyy-]mm", SArg(*month));
             goto end;
         }
-
-        datetime = (DateTime){
-            .year  = (int16_t)i64_from_str(cut.head),
-            .month = (int16_t)i64_from_str(cut.tail),
-            .day   = 1,
-        };
-
-        if (!date_is_valid(datetime)) {
-            log_error("Invalid date format: '%.*s', must be in yyyy-mm", SArg(*month));
-            goto end;
-        }
-    } else {
-        datetime = datetime_now(DateTime_Local);
     }
 
     // use default amount if no amount (or 0) was provided
@@ -1516,14 +1538,15 @@ bool command_fund_add(Command *self, Str program_name, int argc, char **argv, sq
 
 
     // insert into expenses table too
-    sb_pushf(&sql, "insert into expenses(price, tag, info, datetime_added)"
-                    " values (?, 'fund-add', 'added to fund: %.*s', ?);", SArg(name));
+    sb_pushf(&sql, "insert into expenses(price, tag, info, datetime_added, datetime_transaction)"
+                    " values (?, 'fund-add', 'added to fund: %.*s', ?, ?);", SArg(name));
     sql_str = sb_to_str(&sql);
     if (sqlite3_prepare_v2(db, sql_str.data, sql_str.length, &stmt, NULL)) goto end;
     if (sqlite3_bind_int64(stmt, 1, -amount)) goto end;
 
     Str datetime_iso = datetime_to_iso(tmp.arena, datetime);
     if (sqlite3_bind_text(stmt, 2, datetime_iso.data, datetime_iso.length, SQLITE_STATIC)) goto end;
+    if (sqlite3_bind_text(stmt, 3, datetime_iso.data, datetime_iso.length, SQLITE_STATIC)) goto end;
 
     log_debug("Running: %s", sqlite3_expanded_sql(stmt));
     if (sqlite3_step(stmt) != SQLITE_DONE) goto end;
