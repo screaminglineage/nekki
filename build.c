@@ -22,7 +22,6 @@
     #include <tlhelp32.h>
 #elif OS_LINUX
     #include <ctype.h>
-    #include "dir_walker.h"
 #endif
 
 #if OS_LINUX
@@ -89,6 +88,7 @@ static Cmd prepare_compiler(Str compiler, bool optimize, bool sanitizers, Str fi
             cmd_push(&command, S("-fsanitize=undefined,address"));
         }
     }
+    cmd_push_many(&command, S("-Lsqlite-build"), S("-lsqlite3"));
 
 #elif OS_WINDOWS
     // Resolves the absolute path of filename instead of using a relative path here
@@ -394,7 +394,11 @@ int main(int argc, char **argv) {
             migi_log(Log_Info, "Running (Dry Run): %.*s", SArg(strlist_join(arena, &run_cmd.args, S(" "))));
             cmd_reset(&run_cmd);
         } else {
-            CmdResult res = cmd_run(&run_cmd, .shell=!OS_WINDOWS && *debug, .background=!OS_WINDOWS && *debug);
+#if OS_WINDOWS
+            CmdResult res = cmd_run(&run_cmd, .shell=false, .background=false);
+#else
+            CmdResult res = cmd_run(&run_cmd, .shell=*debug, .background=*debug);
+#endif
             if (res.code != 0) {
                 migi_log(Log_Error, "Program: `%.*s` exited with code: %d", SArg(executable_path), res.code);
                 return 1;

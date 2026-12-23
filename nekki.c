@@ -24,6 +24,7 @@
 
 // TODO: import/export dont support funds table as well as datetime_transaction
 // field
+// TODO: add a flag to import that to also support time in local timezone
 
 // TODO: add a flag to subcommand 'list' which adds up the deferred prices too
 // Also add a similar flag which includes deferred prices in next month's list
@@ -34,6 +35,11 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <inttypes.h>
+
+#if OS_LINUX
+    #include <time.h>
+#endif
 
 #include "sqlite/sqlite3.h"
 
@@ -92,7 +98,28 @@ DateTime datetime_now(DateTimeOpt flags) {
         .sec   = local_time.wSecond,
     };
 #else
-    #error "implement function for platform"
+    time_t now = time(NULL);
+
+    struct tm datetime;
+
+    // NOTE: localtime and gmtime are not thread-safe
+    // use localtime_r and gmtime_r if multi-threading is required sometime (probably never)
+    if (flags & DateTime_Utc) {
+        datetime = *gmtime(&now);
+    } else if (flags & DateTime_Local) {
+        datetime = *localtime(&now);
+    } else {
+        migi_unreachable();
+    }
+
+    return (DateTime){
+        .year  = datetime.tm_year + 1900,
+        .month = datetime.tm_mon  + 1,
+        .day   = datetime.tm_mday,
+        .hour  = datetime.tm_hour,
+        .min   = datetime.tm_min,
+        .sec   = datetime.tm_sec,
+    };
 #endif
 }
 
@@ -384,7 +411,8 @@ DateTime get_next_day(DateTime datetime) {
     return result;
 }
 
-
+// TODO: make these functions into a single one
+// datetime_convert(source, dest) where source/dest can be local or utc respectively
 DateTime datetime_to_utc(DateTime local) {
 #if OS_WINDOWS
     SYSTEMTIME datetime_local = (SYSTEMTIME){
@@ -408,7 +436,26 @@ DateTime datetime_to_utc(DateTime local) {
         .sec   = datetime_utc.wSecond,
     };
 #else
-#error "implement function for platform"
+    struct tm datetime = {
+        .tm_year   = local.year  - 1900,
+        .tm_mon    = local.month - 1,
+        .tm_mday   = local.day,
+        .tm_hour   = local.hour,
+        .tm_min    = local.min,
+        .tm_sec    = local.sec,
+    };
+
+    time_t time = mktime(&datetime);
+    struct tm datetime_utc = *gmtime(&time);
+
+    return (DateTime){
+        .year  = datetime_utc.tm_year + 1900,
+        .month = datetime_utc.tm_mon  + 1,
+        .day   = datetime_utc.tm_mday,
+        .hour  = datetime_utc.tm_hour,
+        .min   = datetime_utc.tm_min,
+        .sec   = datetime_utc.tm_sec,
+    };
 #endif
 }
 
@@ -437,7 +484,26 @@ DateTime datetime_to_local(DateTime utc) {
         .sec   = datetime_local.wSecond,
     };
 #else
-#error "implement function for platform"
+   struct tm datetime = {
+        .tm_year   = utc.year  - 1900,
+        .tm_mon    = utc.month - 1,
+        .tm_mday   = utc.day,
+        .tm_hour   = utc.hour,
+        .tm_min    = utc.min,
+        .tm_sec    = utc.sec,
+    };
+
+    time_t time = timegm(&datetime);
+    struct tm datetime_local = *localtime(&time);
+
+    return (DateTime){
+        .year  = datetime_local.tm_year + 1900,
+        .month = datetime_local.tm_mon  + 1,
+        .day   = datetime_local.tm_mday,
+        .hour  = datetime_local.tm_hour,
+        .min   = datetime_local.tm_min,
+        .sec   = datetime_local.tm_sec,
+    };
 #endif
 }
 
@@ -610,10 +676,10 @@ bool db_prepare_and_run(sqlite3 *db, Str sql, StrSpan to_bind) {
         return false;
     }
 
-    for (int i = 0; i < to_bind.length; i++) {
+    for (size_t i = 0; i < to_bind.length; i++) {
         err = sqlite3_bind_text(stmt, i + 1, to_bind.data[i].data, to_bind.data[i].length, SQLITE_STATIC);
         if (err) {
-            migi_log(Log_Error, "Failed to bind parameter, %d, to statement", i + 1);
+            migi_log(Log_Error, "Failed to bind parameter, %zu, to statement", i + 1);
             return false;
         }
     }
@@ -897,7 +963,7 @@ bool command_add(Command *self, Str program_name, int argc, char **argv, sqlite3
 
     Str sql = S("insert into expenses(price, tag, info, datetime_added, datetime_transaction) values(?, ?, ?, ?, ?);");
     // TODO: fix the TODO above db_prepare_and_run to not have to do this stupid shit
-    StrSpan to_bind = str_span(strf(tmp.arena, "%lld", price), tag, info, date_added_iso, date_transaction_iso);
+    StrSpan to_bind = str_span(strf(tmp.arena, "%"PRId64, price), tag, info, date_added_iso, date_transaction_iso);
     result = db_prepare_and_run(db, sql, to_bind);
     log_debug("Inserted: %.*s, %.*s, '%.*s'", SArg(price_str), SArg(tag), SArg(info));
 
@@ -982,7 +1048,7 @@ int sql_push_filters(StrBuilder *sql, bool all, StrList tags, DBField datetime_f
 // NOTE: Returns the index of the flag that is set, or -1 if multiple were set
 bool check_mutually_exclusive(CliArg **mutually_exclusive, size_t mutually_exclusive_length, int *set_index) {
     int set = -1;
-    for (int i = 0; i < mutually_exclusive_length; i++) {
+    for (size_t i = 0; i < mutually_exclusive_length; i++) {
         if (mutually_exclusive[i]->was_set) {
             if (set != -1) {
                 log_error("options '-%.*s' and '-%.*s' are mutually exclusive",
@@ -1164,6 +1230,7 @@ bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite
     }
 
     if (net_balance != 0) printf("NET BALANCE: %.2f", net_balance);
+    printf("\n");
 
     result = true;
 end:
@@ -1210,8 +1277,8 @@ bool command_edit(Command *self, Str program_name, int argc, char **argv, sqlite
         strlist_foreach(delete, del_id_node) {
             int64_t del_id = i64_from_str(del_id_node->string);
             if (!db_entry_exists(db, del_id)) {
-                log_error("invalid id passed to option '-%.*s': '%lld'", SArg(cli_var_name(delete)), del_id);
-                return false;
+                log_error("invalid id passed to option '-%.*s': '%"PRId64"'", SArg(cli_var_name(delete)), del_id);
+                goto end;
             }
 
             if (count > 0) sb_push(&sql, ",");
@@ -1226,7 +1293,7 @@ bool command_edit(Command *self, Str program_name, int argc, char **argv, sqlite
 
     } else {
         if (!db_entry_exists(db, *id)) {
-            log_error("invalid id passed to option '-%.*s': '%lld'", SArg(cli_var_name(id)), *id);
+            log_error("invalid id passed to option '-%.*s': '%"PRId64"'", SArg(cli_var_name(id)), *id);
             return false;
         }
 
@@ -1464,6 +1531,7 @@ bool command_fund_list(Command *self, Str program_name, int argc, char **argv, s
 
     if (!cli_parse_args(argc, argv, .help = self->help, .executable=program_name, .ignore_first=true, .cli = &cli)) return false;
 
+    unused(utc);
     // TODO: print proper output
     if (!db_run_and_output(db, S("select * from funds;"))) return false;
     return true;
@@ -1673,12 +1741,12 @@ int expense_to_csv(void *csv_, int cols, char **row, char **header) {
 
     int64_t amount = strtoll(row[1], NULL, 10);
     if (amount > 0) {
-        sb_pushf(csv, "+%lld,", amount);
+        sb_pushf(csv, "+%"PRId64",", amount);
     } else {
-        sb_pushf(csv, "-%lld,", -amount);
+        sb_pushf(csv, "-%"PRId64",", -amount);
     }
 
-    for (size_t i = 2; i < cols - 1; i++) {
+    for (int i = 2; i < cols - 1; i++) {
         if (row[i]) sb_push(csv, row[i]);
         sb_push(csv, ",");
     }
@@ -1771,7 +1839,7 @@ static void print_subcommand_help(Command *commands, size_t command_length) {
         span_foreach(&cmd->aliases, alias) {
             total += S(", ").length + alias->length;
         }
-        longest = max(longest, total);
+        longest = max_of(longest, total);
     }
 
     fprintf(stderr, "Available subcommands are:\n");
@@ -1802,7 +1870,7 @@ int main(int argc, char **argv) {
 
     // TODO: use an env var for this instead
     Str db_path = get_cwd_executable(tmp.arena);
-    db_path     = path_push(tmp.arena, db_path, S("\\"), S("data.db"));
+    db_path     = path_push(tmp.arena, db_path, S("/"), S("data.db"));
     if (!db_init(db_path, &db)) goto end;
 
     Command commands[] = {
@@ -1902,7 +1970,6 @@ int main(int argc, char **argv) {
         goto end;
     }
 
-    StrSpan args = {0};
     Str command = str_from_cstr(shift_args(argc, argv));
 
     bool found = false;
