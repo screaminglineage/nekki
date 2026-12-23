@@ -667,7 +667,7 @@ end:
 // db_prepare_and_run(db, sql, sql_span(sql_int(1), sql_str("sadjhsa"), ...)
 bool db_prepare_and_run(sqlite3 *db, Str sql, StrSpan to_bind) {
     int err;
-    sqlite3_stmt *stmt;
+    sqlite3_stmt *stmt = NULL;
     const char *tail_ptr;
     err = sqlite3_prepare_v2(db, sql.data, sql.length, &stmt, &tail_ptr);
     if (err) {
@@ -705,7 +705,7 @@ bool db_field_by_name(sqlite3 *db, Str name, DBField field, void *value) {
 
     Str sql = strf(tmp.arena, "select %s from funds where name = ?;", db_field_names[field]);
 
-    sqlite3_stmt *stmt;
+    sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(db, sql.data, sql.length, &stmt, NULL)) goto end;
     if (sqlite3_bind_text(stmt, 1, name.data, name.length, SQLITE_STATIC)) goto end;
 
@@ -763,7 +763,7 @@ bool db_field_by_id(sqlite3 *db, int64_t id, DBField field, void *value) {
 
     Str sql = strf(tmp.arena, "select %s from expenses where id = ?;", db_field_names[field]);
 
-    sqlite3_stmt *stmt;
+    sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(db, sql.data, sql.length, &stmt, NULL)) goto end;
     if (sqlite3_bind_int(stmt, 1, id)) goto end;
 
@@ -810,6 +810,7 @@ bool db_field_by_id(sqlite3 *db, int64_t id, DBField field, void *value) {
 
     found = true;
 end:
+    sqlite3_finalize(stmt);
     arena_temp_release(tmp);
     return found;
 }
@@ -823,7 +824,7 @@ bool db_entry_exists(sqlite3 *db, int64_t id) {
 bool db_run_and_output(sqlite3 *db, Str sql) {
     log_debug("Running: %.*s", SArg(sql));
 
-    sqlite3_stmt *stmt;
+    sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(db, sql.data, sql.length, &stmt, NULL)) {
         const char *error = sqlite3_errmsg(db);
         log_error("Failed to run query: %s", error);
@@ -1181,7 +1182,7 @@ bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite
         sb_push(&sql, ";");
 
         Str sql_str = sb_to_str(&sql);
-        sqlite3_stmt *stmt;
+        sqlite3_stmt *stmt = NULL;
         if (sqlite3_prepare_v2(db, sql_str.data, sql_str.length, &stmt, NULL)) goto end;
 
         int count = 0;
@@ -1210,7 +1211,7 @@ bool command_list(Command *self, Str program_name, int argc, char **argv, sqlite
 
         Str sql_str = sb_to_str(&sql);
         log_debug("Running: '%.*s'", SArg(sql_str));
-        sqlite3_stmt *stmt;
+        sqlite3_stmt *stmt = NULL;
         if (sqlite3_prepare_v2(db, sql_str.data, sql_str.length, &stmt, NULL)) goto end;
 
         int count = 0;
@@ -1294,7 +1295,7 @@ bool command_edit(Command *self, Str program_name, int argc, char **argv, sqlite
     } else {
         if (!db_entry_exists(db, *id)) {
             log_error("invalid id passed to option '-%.*s': '%"PRId64"'", SArg(cli_var_name(id)), *id);
-            return false;
+            goto end;
         }
 
         int count = 1;
@@ -1411,7 +1412,7 @@ bool command_search(Command *self, Str program_name, int argc, char **argv, sqli
         return false;
     }
 
-    sqlite3_stmt *stmt;
+    sqlite3_stmt *stmt = NULL;
     Str sql = S("select * from expenses where tag like '%' || ? || '%' or info like '%' || ? || '%'");
     if (sqlite3_prepare_v2(db, sql.data, sql.length, &stmt, NULL)) goto end;
 
@@ -1459,7 +1460,7 @@ bool db_balance_for_month(sqlite3 *db, int year, Month month, int64_t *balance) 
     sb_push(&sql, ";");
 
     Str sql_str = sb_to_str(&sql);
-    sqlite3_stmt *stmt;
+    sqlite3_stmt *stmt = NULL;
     if (sqlite3_prepare_v2(db, sql_str.data, sql_str.length, &stmt, NULL)) goto end;
 
     int ret;
@@ -1495,7 +1496,7 @@ bool command_fund_create(Command *self, Str program_name, int argc, char **argv,
         return false;
     }
 
-    sqlite3_stmt *stmt;
+    sqlite3_stmt *stmt = NULL;
     Str sql = S("insert into funds(name, info, amount_default) values(?, ?, ?);");
     if (sqlite3_prepare_v2(db, sql.data, sql.length, &stmt, NULL)) goto end;
 
@@ -1663,7 +1664,7 @@ bool command_import(Command *self, Str program_name, int argc, char **argv, sqli
     Temp tmp = arena_temp();
     Str to_import = str_from_file(tmp.arena, cli.pos_args.head->string);
 
-    sqlite3_stmt *stmt;
+    sqlite3_stmt *stmt = NULL;
     Str sql = S("insert into expenses(price, tag, info, datetime_added) values(?, ?, ?, ?);");
     if (sqlite3_prepare_v2(db, sql.data, sql.length, &stmt, NULL)) goto end;
 
